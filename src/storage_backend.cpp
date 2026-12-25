@@ -22,6 +22,8 @@ namespace {
 
 inline constexpr std::size_t kSlabHeaderBytes = 64U;
 inline constexpr std::size_t kHeaderCrcOffset = 48U;
+inline constexpr std::array<uint8_t, 4U> kSegmentSealMagic{'F', 'S', 'E', 'L'};
+inline constexpr std::size_t kSegmentSealFooterBytes = 32U;
 
 std::size_t lane_to_index(HorizonLane lane) noexcept {
     return (lane == HorizonLane::Far) ? 1U : 0U;
@@ -39,6 +41,68 @@ uint16_t read_u16_le_raw(const uint8_t* p) noexcept {
 uint32_t read_u32_le_raw(const uint8_t* p) noexcept {
     return static_cast<uint32_t>(p[0]) | (static_cast<uint32_t>(p[1]) << 8U) |
            (static_cast<uint32_t>(p[2]) << 16U) | (static_cast<uint32_t>(p[3]) << 24U);
+}
+
+uint64_t read_u64_le_raw(const uint8_t* p) noexcept {
+    uint64_t val = 0ULL;
+    for (unsigned i = 0U; i < 8U; ++i) {
+        val |= static_cast<uint64_t>(p[i]) << (i * 8U);
+    }
+    return val;
+}
+
+void write_u32_le_raw(uint8_t* p, uint32_t val) noexcept {
+    p[0] = static_cast<uint8_t>(val & 0xFFU);
+    p[1] = static_cast<uint8_t>((val >> 8U) & 0xFFU);
+    p[2] = static_cast<uint8_t>((val >> 16U) & 0xFFU);
+    p[3] = static_cast<uint8_t>((val >> 24U) & 0xFFU);
+}
+
+void write_u64_le_raw(uint8_t* p, uint64_t val) noexcept {
+    for (unsigned i = 0U; i < 8U; ++i) {
+        p[i] = static_cast<uint8_t>((val >> (i * 8U)) & 0xFFULL);
+    }
+}
+
+std::array<uint8_t, kSegmentSealFooterBytes> encode_seal_footer(uint64_t expected_slab_count,
+                                                                uint64_t expected_data_bytes) noexcept {
+    std::array<uint8_t, kSegmentSealFooterBytes> buf{};
+    std::memcpy(buf.data(), kSegmentSealMagic.data(), 4U);
+    write_u32_le_raw(buf.data() + 4U, static_cast<uint32_t>(kFieldSlabFormatVersion));
+    write_u64_le_raw(buf.data() + 8U, expected_slab_count);
+    write_u64_le_raw(buf.data() + 16U, expected_data_bytes);
+    write_u32_le_raw(buf.data() + 24U, 0U);
+    const uint32_t crc = crc32c(std::span<const uint8_t>(buf.data(), 28U));
+    write_u32_le_raw(buf.data() + 28U, crc);
+    return buf;
+}
+
+bool verify_seal_footer(std::span<const uint8_t> footer,
+                        uint64_t& expected_slab_count_out,
+                        uint64_t& expected_data_bytes_out) noexcept {
+    if (footer.size() != kSegmentSealFooterBytes) {
+        return false;
+    }
+    std::array<uint8_t, 4U> magic{};
+    std::memcpy(magic.data(), footer.data(), 4U);
+    if (magic != kSegmentSealMagic) {
+        return false;
+    }
+    const uint32_t version = read_u32_le_raw(footer.data() + 4U);
+    const uint64_t slab_count = read_u64_le_raw(footer.data() + 8U);
+    const uint64_t data_bytes = read_u64_le_raw(footer.data() + 16U);
+    const uint32_t reserved = read_u32_le_raw(footer.data() + 24U);
+    const uint32_t stored_crc = read_u32_le_raw(footer.data() + 28U);
+    if (version != static_cast<uint32_t>(kFieldSlabFormatVersion) || reserved != 0U) {
+        return false;
+    }
+    const uint32_t computed_crc = crc32c(footer.subspan(0U, 28U));
+    if (computed_crc != stored_crc) {
+        return false;
+    }
+    expected_slab_count_out = slab_count;
+    expected_data_bytes_out = data_bytes;
+    return true;
 }
 
 std::string format_segment_filename(HorizonLane lane, SegmentId segment_id, bool sealed) {
@@ -241,6 +305,31 @@ Result<SegmentScanResult> scan_segment_bytes(std::span<const uint8_t> data, bool
     return {std::move(out), Status::Ok()};
 }
 
+Result<SegmentScanResult> scan_sealed_segment_bytes(std::span<const uint8_t> data) {
+    if (data.size() < kSegmentSealFooterBytes) {
+        return {{}, Status::Error(StatusCode::Corruption)};
+    }
+    const std::size_t payload_bytes = data.size() - kSegmentSealFooterBytes;
+    uint64_t expected_slab_count = 0ULL;
+    uint64_t expected_data_bytes = 0ULL;
+    if (!verify_seal_footer(data.subspan(payload_bytes, kSegmentSealFooterBytes),
+                            expected_slab_count, expected_data_bytes)) {
+        return {{}, Status::Error(StatusCode::Corruption)};
+    }
+    if (expected_data_bytes != static_cast<uint64_t>(payload_bytes)) {
+        return {{}, Status::Error(StatusCode::Corruption)};
+    }
+    auto scan_res = scan_segment_bytes(data.subspan(0U, payload_bytes), false);
+    if (!scan_res.ok()) {
+        return {{}, scan_res.status};
+    }
+    if (scan_res.value.valid_end_offset != payload_bytes ||
+        static_cast<uint64_t>(scan_res.value.slabs.size()) != expected_slab_count) {
+        return {{}, Status::Error(StatusCode::Corruption)};
+    }
+    return scan_res;
+}
+
 Status ensure_directory_exists(const std::string& dir) {
     if (dir.empty()) {
         return Status::Error(StatusCode::InvalidArgument);
@@ -280,7 +369,8 @@ Status InMemoryBackend::append_slab(const FieldSlab& slab) {
         active_segment_ids_[idx] = seg_id;
     }
 
-    MemorySegment& seg = segments_.at(active_segment_ids_[idx]);
+    const SegmentId newest_seg_id = active_segment_ids_[idx];
+    MemorySegment& seg = segments_.at(newest_seg_id);
     seg.slabs.push_back(slab);
     seg.descriptor.byte_size += encoded.value.size();
 
@@ -289,8 +379,8 @@ Status InMemoryBackend::append_slab(const FieldSlab& slab) {
         active_segment_ids_[idx] = 0U;
     }
 
-    // Enforce bounded retention (max_retained_slabs): evict oldest sealed segments first,
-    // then oldest slab from the oldest active segment if still over budget.
+    // Enforce bounded retention (max_retained_slabs): evict oldest slabs from older
+    // sealed/active segments first, and never evict the just-appended newest slab.
     if (config_.max_retained_slabs > 0U) {
         auto count_total_slabs = [&]() -> std::size_t {
             std::size_t total = 0U;
@@ -301,41 +391,53 @@ Status InMemoryBackend::append_slab(const FieldSlab& slab) {
             return total;
         };
 
+        auto pop_front_slab = [&](SegmentId target_seg_id) {
+            auto& target_seg = segments_.at(target_seg_id);
+            const auto evicted_enc = encode_slab(target_seg.slabs.front());
+            if (evicted_enc.ok() && target_seg.descriptor.byte_size >= evicted_enc.value.size()) {
+                target_seg.descriptor.byte_size -= evicted_enc.value.size();
+            }
+            target_seg.slabs.erase(target_seg.slabs.begin());
+            if (target_seg.slabs.empty()) {
+                for (std::size_t i = 0U; i < active_segment_ids_.size(); ++i) {
+                    if (active_segment_ids_[i] == target_seg_id) {
+                        active_segment_ids_[i] = 0U;
+                    }
+                }
+                segments_.erase(target_seg_id);
+            }
+        };
+
         while (count_total_slabs() > config_.max_retained_slabs) {
             SegmentId oldest_sealed = 0U;
             for (const auto& [sid, s] : segments_) {
-                if (s.descriptor.sealed && (oldest_sealed == 0U || sid < oldest_sealed)) {
+                if (sid != newest_seg_id && s.descriptor.sealed && !s.slabs.empty() &&
+                    (oldest_sealed == 0U || sid < oldest_sealed)) {
                     oldest_sealed = sid;
                 }
             }
             if (oldest_sealed != 0U) {
-                segments_.erase(oldest_sealed);
+                pop_front_slab(oldest_sealed);
                 continue;
             }
 
-            SegmentId oldest_active = 0U;
+            SegmentId oldest_other_active = 0U;
             for (const auto& [sid, s] : segments_) {
-                if (!s.slabs.empty() && (oldest_active == 0U || sid < oldest_active)) {
-                    oldest_active = sid;
+                if (sid != newest_seg_id && !s.slabs.empty() &&
+                    (oldest_other_active == 0U || sid < oldest_other_active)) {
+                    oldest_other_active = sid;
                 }
             }
-            if (oldest_active == 0U) {
+            if (oldest_other_active != 0U) {
+                pop_front_slab(oldest_other_active);
+                continue;
+            }
+
+            const auto newest_it = segments_.find(newest_seg_id);
+            if (newest_it == segments_.end() || newest_it->second.slabs.size() <= 1U) {
                 break;
             }
-            auto& active_seg = segments_.at(oldest_active);
-            const auto evicted_enc = encode_slab(active_seg.slabs.front());
-            if (evicted_enc.ok() && active_seg.descriptor.byte_size >= evicted_enc.value.size()) {
-                active_seg.descriptor.byte_size -= evicted_enc.value.size();
-            }
-            active_seg.slabs.erase(active_seg.slabs.begin());
-            if (active_seg.slabs.empty()) {
-                for (std::size_t i = 0U; i < active_segment_ids_.size(); ++i) {
-                    if (active_segment_ids_[i] == oldest_active) {
-                        active_segment_ids_[i] = 0U;
-                    }
-                }
-                segments_.erase(oldest_active);
-            }
+            pop_front_slab(newest_seg_id);
         }
     }
 
@@ -444,6 +546,39 @@ SlabFileBackend::~SlabFileBackend() {
     }
 }
 
+Status SlabFileBackend::ensure_directory_scanned() {
+    if (dir_scanned_) {
+        return Status::Ok();
+    }
+    DIR* dir = ::opendir(config_.data_dir.c_str());
+    if (dir == nullptr) {
+        return Status::Error(StatusCode::IoError);
+    }
+    SegmentId max_seen_id = 0U;
+    for (;;) {
+        errno = 0;
+        const struct dirent* ent = ::readdir(dir);
+        if (ent == nullptr) {
+            if (errno != 0) {
+                ::closedir(dir);
+                return Status::Error(StatusCode::IoError);
+            }
+            break;
+        }
+        const std::string name(ent->d_name);
+        HorizonLane lane = HorizonLane::Near;
+        SegmentId seg_id = 0U;
+        bool is_sealed = false;
+        if (parse_segment_filename(name, lane, seg_id, is_sealed)) {
+            max_seen_id = std::max(max_seen_id, seg_id);
+        }
+    }
+    ::closedir(dir);
+    next_segment_id_ = std::max<SegmentId>(next_segment_id_, max_seen_id + 1U);
+    dir_scanned_ = true;
+    return Status::Ok();
+}
+
 Status SlabFileBackend::append_slab(const FieldSlab& slab) {
     if (data_dir_fd_ < 0) {
         if (const Status st = ensure_directory_exists(config_.data_dir); !st.ok()) {
@@ -470,10 +605,13 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
     SegmentId& active_seg_id = (lane == HorizonLane::Far) ? far_segment_id_ : near_segment_id_;
 
     if (active_fd < 0) {
+        if (const Status scan_st = ensure_directory_scanned(); !scan_st.ok()) {
+            return scan_st;
+        }
         const SegmentId new_seg_id = next_segment_id_++;
         const std::string path =
             join_path(config_.data_dir, format_segment_filename(lane, new_seg_id, false));
-        const int fd = ::open(path.c_str(), O_CREAT | O_RDWR | O_APPEND, 0644);
+        const int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_RDWR | O_APPEND, 0644);
         if (fd < 0) {
             return Status::Error(StatusCode::IoError);
         }
@@ -484,6 +622,7 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
         active_fd = fd;
         active_seg_id = new_seg_id;
         active_segment_bytes_[idx] = 0U;
+        active_slab_counts_[idx] = 0U;
         active_has_records_[idx] = false;
     }
 
@@ -501,6 +640,7 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
             active_fd = -1;
             active_seg_id = 0U;
             active_segment_bytes_[idx] = 0U;
+            active_slab_counts_[idx] = 0U;
             active_has_records_[idx] = false;
             lane_dirty_error_[idx] = true;
         }
@@ -508,19 +648,49 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
     }
 
     active_segment_bytes_[idx] += encoded.value.size();
+    active_slab_counts_[idx] += 1U;
     if (!slab.records.empty()) {
         active_has_records_[idx] = true;
     }
 
     if (config_.segment_target_bytes > 0U &&
         active_segment_bytes_[idx] >= config_.segment_target_bytes) {
-        if (const Status sync_st = sync_file_fd(active_fd, config_.use_full_fsync); !sync_st.ok()) {
-            return sync_st;
-        }
         const std::string active_path =
             join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, false));
         const std::string sealed_path =
             join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, true));
+
+        // Refuse to overwrite an existing sealed segment file.
+        struct stat existing_st{};
+        if (::stat(sealed_path.c_str(), &existing_st) == 0 || errno != ENOENT) {
+            lane_dirty_error_[idx] = true;
+            return Status::Error(StatusCode::IoError);
+        }
+
+        const std::size_t data_bytes = active_segment_bytes_[idx];
+        const auto footer = encode_seal_footer(active_slab_counts_[idx], data_bytes);
+        if (const Status fwr_st = write_all_fd(active_fd, footer); !fwr_st.ok()) {
+            const bool trunc_ok = (::ftruncate(active_fd, static_cast<off_t>(data_bytes)) == 0);
+            const bool seek_ok = (::lseek(active_fd, static_cast<off_t>(data_bytes), SEEK_SET) ==
+                                  static_cast<off_t>(data_bytes));
+            const Status sync_st = trunc_ok ? sync_file_fd(active_fd, config_.use_full_fsync)
+                                            : Status::Error(StatusCode::IoError);
+            if (!trunc_ok || !seek_ok || !sync_st.ok()) {
+                ::close(active_fd);
+                active_fd = -1;
+                active_seg_id = 0U;
+                active_segment_bytes_[idx] = 0U;
+                active_slab_counts_[idx] = 0U;
+                active_has_records_[idx] = false;
+                lane_dirty_error_[idx] = true;
+            }
+            return fwr_st;
+        }
+
+        if (const Status sync_st = sync_file_fd(active_fd, config_.use_full_fsync); !sync_st.ok()) {
+            lane_dirty_error_[idx] = true;
+            return sync_st;
+        }
         ::close(active_fd);
         active_fd = -1;
 
@@ -532,13 +702,14 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
             lane_dirty_error_[idx] = true;
             return dir_st;
         }
-        sealed_segments_.push_back(
-            SegmentDescriptor{active_seg_id, lane, active_segment_bytes_[idx], true});
+        sealed_segments_.push_back(SegmentDescriptor{
+            active_seg_id, lane, data_bytes + kSegmentSealFooterBytes, true});
         if (active_has_records_[idx]) {
             has_durable_state_ = true;
         }
         active_seg_id = 0U;
         active_segment_bytes_[idx] = 0U;
+        active_slab_counts_[idx] = 0U;
         active_has_records_[idx] = false;
     }
 
@@ -579,17 +750,21 @@ Result<std::vector<SegmentDescriptor>> SlabFileBackend::list_sealed_segments() c
 
 Result<std::vector<FieldSlab>> SlabFileBackend::scan_segment(SegmentId segment_id) const {
     std::optional<std::string> found_path;
+    bool found_is_sealed = false;
     if (segment_id == near_segment_id_ && near_segment_id_ != 0U) {
         found_path =
             join_path(config_.data_dir, format_segment_filename(HorizonLane::Near, segment_id, false));
+        found_is_sealed = false;
     } else if (segment_id == far_segment_id_ && far_segment_id_ != 0U) {
         found_path =
             join_path(config_.data_dir, format_segment_filename(HorizonLane::Far, segment_id, false));
+        found_is_sealed = false;
     } else {
         for (const auto& desc : sealed_segments_) {
             if (desc.segment_id == segment_id) {
                 found_path =
                     join_path(config_.data_dir, format_segment_filename(desc.lane, segment_id, true));
+                found_is_sealed = true;
                 break;
             }
         }
@@ -608,6 +783,7 @@ Result<std::vector<FieldSlab>> SlabFileBackend::scan_segment(SegmentId segment_i
                 join_path(config_.data_dir, format_segment_filename(lane, segment_id, sealed));
             if (::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode)) {
                 found_path = p;
+                found_is_sealed = sealed;
                 break;
             }
         }
@@ -622,7 +798,8 @@ Result<std::vector<FieldSlab>> SlabFileBackend::scan_segment(SegmentId segment_i
         return {{}, bytes_res.status};
     }
 
-    auto scan_res = scan_segment_bytes(bytes_res.value, false);
+    auto scan_res = found_is_sealed ? scan_sealed_segment_bytes(bytes_res.value)
+                                    : scan_segment_bytes(bytes_res.value, false);
     if (!scan_res.ok()) {
         return {{}, scan_res.status};
     }
@@ -642,10 +819,12 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
     near_segment_id_ = 0U;
     far_segment_id_ = 0U;
     active_segment_bytes_ = {0U, 0U};
+    active_slab_counts_ = {0U, 0U};
     active_has_records_ = {false, false};
     lane_dirty_error_ = {false, false};
     sealed_segments_.clear();
     has_durable_state_ = false;
+    dir_scanned_ = false;
 
     if (data_dir_fd_ < 0) {
         if (const Status st = ensure_directory_exists(config_.data_dir); !st.ok()) {
@@ -708,6 +887,7 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
     std::sort(near_files.begin(), near_files.end(), by_id);
     std::sort(far_files.begin(), far_files.end(), by_id);
     next_segment_id_ = max_seen_id + 1U;
+    dir_scanned_ = true;
 
     StorageRecoveryReport report{};
     report.near_segments = near_files.size();
@@ -720,7 +900,7 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
             const auto& file = files[i];
             const bool is_last_file = (i + 1U == files.size());
             // Torn-tail truncation is strictly permitted ONLY on unsealed .active files.
-            // Sealed .slab files are immutable and MUST fail with Corruption on any truncation.
+            // Sealed .slab files MUST verify the authenticated 32-byte FSEL seal footer.
             const bool allow_torn_tail = !file.is_sealed;
 
             auto raw_res = read_entire_file(file.path);
@@ -728,7 +908,8 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
                 return raw_res.status;
             }
 
-            auto scan_res = scan_segment_bytes(raw_res.value, allow_torn_tail);
+            auto scan_res = file.is_sealed ? scan_sealed_segment_bytes(raw_res.value)
+                                           : scan_segment_bytes(raw_res.value, allow_torn_tail);
             if (!scan_res.ok()) {
                 return scan_res.status;
             }
@@ -777,21 +958,42 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
                     near_segment_id_ = file.id;
                 }
                 active_segment_bytes_[idx] = scan_res.value.valid_end_offset;
+                active_slab_counts_[idx] = static_cast<uint64_t>(scan_res.value.slabs.size());
                 active_has_records_[idx] = file_has_records;
             } else {
+                std::size_t sealed_bytes = raw_res.value.size();
                 if (!file.is_sealed) {
-                    // Promote any non-tail orphaned .active file cleanly to .slab.
+                    // Promote any non-tail orphaned .active file cleanly to .slab with FSEL footer.
                     const std::string sealed_path =
                         join_path(config_.data_dir, format_segment_filename(lane, file.id, true));
+                    struct stat existing_st{};
+                    if (::stat(sealed_path.c_str(), &existing_st) == 0 || errno != ENOENT) {
+                        return Status::Error(StatusCode::IoError);
+                    }
+                    const int seal_fd = ::open(file.path.c_str(), O_RDWR | O_APPEND);
+                    if (seal_fd < 0) {
+                        return Status::Error(StatusCode::IoError);
+                    }
+                    const auto footer = encode_seal_footer(
+                        static_cast<uint64_t>(scan_res.value.slabs.size()),
+                        static_cast<uint64_t>(scan_res.value.valid_end_offset));
+                    const Status fwr_st = write_all_fd(seal_fd, footer);
+                    const Status sync_st = fwr_st.ok()
+                                               ? sync_file_fd(seal_fd, config_.use_full_fsync)
+                                               : fwr_st;
+                    ::close(seal_fd);
+                    if (!sync_st.ok()) {
+                        return sync_st;
+                    }
                     if (::rename(file.path.c_str(), sealed_path.c_str()) != 0) {
                         return Status::Error(StatusCode::IoError);
                     }
                     if (const Status dir_st = sync_dir_fd(data_dir_fd_); !dir_st.ok()) {
                         return dir_st;
                     }
+                    sealed_bytes = scan_res.value.valid_end_offset + kSegmentSealFooterBytes;
                 }
-                sealed_segments_.push_back(
-                    SegmentDescriptor{file.id, lane, scan_res.value.valid_end_offset, true});
+                sealed_segments_.push_back(SegmentDescriptor{file.id, lane, sealed_bytes, true});
             }
         }
         return Status::Ok();

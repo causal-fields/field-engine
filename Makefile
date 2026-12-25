@@ -17,7 +17,8 @@ ifeq ($(SANITIZERS),1)
 else
     MODE_TAG := release
 endif
-BUILD_DIR ?= build/make-$(CXX_TAG)-$(MODE_TAG)
+BUILD_ROOT ?= build
+BUILD_DIR ?= $(BUILD_ROOT)/make-$(CXX_TAG)-$(MODE_TAG)
 
 CXXFLAGS := -std=c++20 $(OPTFLAGS) -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread -Iinclude
 LDFLAGS := -pthread
@@ -58,7 +59,7 @@ test: $(TEST_BIN)
 	$(TEST_BIN)
 
 asan-test:
-	$(MAKE) CXX="$(CXX)" SANITIZERS=1 OPTFLAGS="-O1 -g" test
+	$(MAKE) CXX="$(CXX)" BUILD_ROOT="$(BUILD_ROOT)" SANITIZERS=1 OPTFLAGS="-O1 -g" test
 
 header-check:
 	@for h in $(HEADERS); do \
@@ -68,4 +69,4 @@ header-check:
 	@echo "All headers passed syntax check with $(CXX)."
 
 clean:
-	rm -rf build/make build/make-*
+	rm -rf $(BUILD_ROOT)/make $(BUILD_ROOT)/make-*

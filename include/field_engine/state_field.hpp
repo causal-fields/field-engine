@@ -148,6 +148,10 @@ public:
     [[nodiscard]] BucketId bucket_for_utc_ms(UtcMs utc_ms) const noexcept;
     [[nodiscard]] BucketId confirmed_gc_watermark() const noexcept;
     void set_confirmed_gc_watermark(BucketId sink_confirmed_gc_watermark) noexcept;
+    // Sync confirmed_gc_watermark_ monotonically and discard any pending tasks, revokes,
+    // or assigned bucket leases at or below the floor (preserving cursors, known_seq_,
+    // and projected coalesce watermarks).
+    void enforce_gc_watermark(BucketId sink_confirmed_gc_watermark);
     [[nodiscard]] std::vector<EntitySeqKey> lookup_task_id(TaskId task_id) const;
 
 private:

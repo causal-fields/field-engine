@@ -108,6 +108,12 @@ public:
                                                            const SinkFenceToken& fence,
                                                            UtcMs now_utc_ms) = 0;
 
+    // Monotonically install a higher bucket ownership generation fence in the sink
+    // BEFORE confirming peer fencing or starting takeover execution, so any stale
+    // owner is immediately fenced even on empty or idle buckets.
+    [[nodiscard]] virtual Status fence_bucket(BucketId bucket_id,
+                                              EpochGen new_owner_gen) = 0;
+
     // Monotonically advance the authoritative sink GC watermark, reclaiming
     // per-bucket generation entries for all bucket_id <= new_watermark.
     [[nodiscard]] virtual Status advance_gc_watermark(BucketId new_watermark,
@@ -156,6 +162,8 @@ public:
     [[nodiscard]] SinkArbitrationResult try_revoke(const RevokeTombstoneRecord& revoke,
                                                    const SinkFenceToken& fence,
                                                    UtcMs now_utc_ms) override;
+    [[nodiscard]] Status fence_bucket(BucketId bucket_id,
+                                      EpochGen new_owner_gen) override;
     [[nodiscard]] Status advance_gc_watermark(BucketId new_watermark,
                                               EpochGen owner_gen) override;
     [[nodiscard]] Result<EpochGen> query_bucket_gen(BucketId bucket_id) const override;
@@ -166,6 +174,8 @@ public:
     [[nodiscard]] SeqNo query_settled_seq(EntityId entity_id) const;
 
 private:
+    void rollback_in_flight(const EntitySeqKey& key, SlotId slot_id) noexcept;
+
     mutable std::mutex mutex_{};
     BucketId sink_gc_watermark_{0U};
     std::unordered_map<BucketId, EpochGen> sink_bucket_gen_{};

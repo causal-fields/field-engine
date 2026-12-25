@@ -134,28 +134,29 @@ void serialize_header_into(const FieldSlabHeader& hdr,
 
 bool validate_task_record(const TaskRecord& task) noexcept {
     return task.seq != 0ULL &&
+           task.due_bucket != 0ULL &&
            static_cast<uint8_t>(task.channel) <= static_cast<uint8_t>(ChannelKind::PeriodicUtc);
 }
 
 bool validate_revoke_record(const RevokeTombstoneRecord& revoke) noexcept {
     return revoke.target_seq != 0ULL &&
+           revoke.target_due_bucket != 0ULL &&
            static_cast<uint32_t>(revoke.reason) <=
                static_cast<uint32_t>(RevokeReason::SupersededByCoalesce);
 }
 
 bool validate_ownership_lease(const OwnershipLeaseRecord& lease) noexcept {
     if (lease.owner_node_id == kInvalidNodeId) {
-        return lease.epoch_gen == 0ULL;
+        return lease.epoch_gen == 0ULL && lease.bucket_id == 0ULL;
     }
-    return is_valid_ballot_node_id(lease.owner_node_id) &&
+    return lease.bucket_id != 0ULL &&
+           is_valid_ballot_node_id(lease.owner_node_id) &&
            ballot_owner(lease.epoch_gen) == lease.owner_node_id;
 }
 
 bool validate_permit_flux(const PermitFluxRecord& flux) noexcept {
-    if (!is_valid_ballot_node_id(flux.to_node_id)) {
-        return false;
-    }
-    if (flux.from_node_id != kInvalidNodeId && !is_valid_ballot_node_id(flux.from_node_id)) {
+    if (!is_valid_ballot_node_id(flux.to_node_id) ||
+        !is_valid_ballot_node_id(flux.from_node_id)) {
         return false;
     }
     return ballot_owner(flux.slot_gen) == flux.to_node_id;
@@ -583,7 +584,7 @@ Result<FieldSlab> decode_slab(std::span<const uint8_t> bytes) {
                     !read_u32_le(body, bpos, task_payload_len)) {
                     return {{}, Status::Error(StatusCode::CorruptedFrame)};
                 }
-                if (task.seq == 0ULL ||
+                if (task.seq == 0ULL || task.due_bucket == 0ULL ||
                     raw_channel > static_cast<uint8_t>(ChannelKind::PeriodicUtc) ||
                     body.size() - bpos != static_cast<std::size_t>(task_payload_len)) {
                     return {{}, Status::Error(StatusCode::CorruptedFrame)};
@@ -606,6 +607,7 @@ Result<FieldSlab> decode_slab(std::span<const uint8_t> bytes) {
                     !read_u64_le(body, bpos, revoke.superseded_coalescing_key) ||
                     bpos != body.size() ||
                     revoke.target_seq == 0ULL ||
+                    revoke.target_due_bucket == 0ULL ||
                     raw_reason > static_cast<uint32_t>(RevokeReason::SupersededByCoalesce)) {
                     return {{}, Status::Error(StatusCode::CorruptedFrame)};
                 }

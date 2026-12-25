@@ -14,7 +14,7 @@ namespace field_engine {
 
 // Endian-safe literal wire magic bytes ("FSLB") — zero byte-order reversal.
 inline constexpr std::array<uint8_t, 4> kFieldSlabMagic{'F', 'S', 'L', 'B'};
-inline constexpr uint16_t kFieldSlabFormatVersion = 1U;
+inline constexpr uint16_t kFieldSlabFormatVersion = 2U;
 
 enum class SlabRecordType : uint8_t {
     Task = 1,

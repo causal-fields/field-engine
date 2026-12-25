@@ -5,6 +5,7 @@
 #include <optional>
 #include <span>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "field_engine/field_slab.hpp"
@@ -59,7 +60,8 @@ public:
     [[nodiscard]] Result<PermitSlotLease> try_acquire_slot(UtcMs now_utc_ms);
 
     // Release an active local permit slot after sink arbitration returns.
-    [[nodiscard]] Status release_slot(SlotId slot_id, SlotGen slot_gen);
+    // Always requires the full PermitSlotLease (including lease_id) to prevent stale
+    // workers from releasing a re-acquired same-generation slot.
     [[nodiscard]] Status release_slot(const PermitSlotLease& lease);
 
     // Mark a locally received or reclaimed slot as confirmed by SinkInterface::try_claim_slot.
@@ -75,11 +77,19 @@ public:
     // (slot_gen, slot_handoff_seq).
     [[nodiscard]] Status absorb_flux(const PermitFluxRecord& flux);
 
+    // Atomic all-or-nothing absorption of a batch of PermitFluxRecords.
+    // Validates every record before mutating any slot so observer bootstrap never
+    // leaves partially absorbed permit state on invalid input.
+    [[nodiscard]] Status absorb_flux_batch(std::span<const PermitFluxRecord> fluxes);
+
     // Absorb peer demand ordered by LocalPermitTurn to prevent demand-oscillation livelock.
     [[nodiscard]] Status update_demand(const PermitDemand& demand);
     [[nodiscard]] std::optional<PermitDemand> peer_demand_for(NodeId peer_id) const;
     [[nodiscard]] std::optional<NodeId> select_demand_transfer_target() const;
     [[nodiscard]] Result<PermitFluxRecord> transfer_idle_slot_to_highest_demand();
+
+    // Clear a peer's fenced status after confirmed rejoin under a higher boot_id.
+    void clear_fenced_peer(NodeId node_id);
 
     // Deterministically select the single takeover owner for slot_id from the alive ring.
     [[nodiscard]] static Result<NodeId> select_takeover_owner(
@@ -125,6 +135,7 @@ private:
     uint64_t next_lease_id_{1U};
     std::vector<SlotState> slots_{};
     std::unordered_map<NodeId, PermitDemand> peer_demands_{};
+    std::unordered_set<NodeId> fenced_peers_{};
 };
 
 }  // namespace field_engine

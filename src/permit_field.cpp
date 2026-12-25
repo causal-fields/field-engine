@@ -69,24 +69,6 @@ Result<PermitSlotLease> PermitField::try_acquire_slot(UtcMs now_utc_ms) {
     return {{}, Status::Error(StatusCode::NoPermitAvailable)};
 }
 
-Status PermitField::release_slot(SlotId slot_id, SlotGen slot_gen) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (!is_valid_ballot_node_id(config_.local_node_id) || slot_id >= slots_.size()) {
-        return Status::Error(StatusCode::InvalidArgument);
-    }
-    SlotState& slot = slots_[slot_id];
-    if (slot.slot_gen != slot_gen) {
-        return Status::Error(StatusCode::StaleGeneration);
-    }
-    if (!slot.in_flight) {
-        return Status::Error(StatusCode::InvalidArgument);
-    }
-    slot.in_flight = false;
-    slot.active_lease_id = 0ULL;
-    slot.acquired_utc_ms = 0LL;
-    return Status::Ok();
-}
-
 Status PermitField::release_slot(const PermitSlotLease& lease) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_valid_ballot_node_id(config_.local_node_id) || lease.slot_id >= slots_.size() ||
@@ -152,6 +134,10 @@ Result<PermitFluxRecord> PermitField::transfer_slot(SlotId slot_id, NodeId targe
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
     slot.acquired_utc_ms = 0LL;
+    if (const auto demand_it = peer_demands_.find(target_node_id);
+        demand_it != peer_demands_.end() && demand_it->second.wanted_permits > 0U) {
+        --demand_it->second.wanted_permits;
+    }
 
     return {PermitFluxRecord{config_.local_node_id, target_node_id, slot_id, new_gen, new_handoff,
                              local_turn_},
@@ -164,7 +150,7 @@ Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
         ballot_owner(flux.slot_gen) != flux.to_node_id) {
         return Status::Error(StatusCode::InvalidArgument);
     }
-    if (flux.from_node_id != kInvalidNodeId && !is_valid_ballot_node_id(flux.from_node_id)) {
+    if (!is_valid_ballot_node_id(flux.from_node_id)) {
         return Status::Error(StatusCode::InvalidArgument);
     }
 
@@ -173,8 +159,7 @@ Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
     const auto new_key = std::tie(flux.slot_gen, flux.slot_handoff_seq);
     if (cur_key < new_key) {
         slot.owner_node_id = flux.to_node_id;
-        slot.last_from_node_id =
-            (flux.from_node_id != kInvalidNodeId) ? flux.from_node_id : flux.to_node_id;
+        slot.last_from_node_id = flux.from_node_id;
         slot.last_flux_turn = flux.local_permit_turn;
         slot.slot_gen = flux.slot_gen;
         slot.slot_handoff_seq = flux.slot_handoff_seq;
@@ -188,10 +173,41 @@ Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
     return Status::Ok();
 }
 
+Status PermitField::absorb_flux_batch(std::span<const PermitFluxRecord> fluxes) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& flux : fluxes) {
+        if (flux.slot_id >= slots_.size() || !is_valid_ballot_node_id(flux.to_node_id) ||
+            !is_valid_ballot_node_id(flux.from_node_id) ||
+            ballot_owner(flux.slot_gen) != flux.to_node_id) {
+            return Status::Error(StatusCode::InvalidArgument);
+        }
+    }
+    for (const auto& flux : fluxes) {
+        SlotState& slot = slots_[flux.slot_id];
+        const auto cur_key = std::tie(slot.slot_gen, slot.slot_handoff_seq);
+        const auto new_key = std::tie(flux.slot_gen, flux.slot_handoff_seq);
+        if (cur_key < new_key) {
+            slot.owner_node_id = flux.to_node_id;
+            slot.last_from_node_id = flux.from_node_id;
+            slot.last_flux_turn = flux.local_permit_turn;
+            slot.slot_gen = flux.slot_gen;
+            slot.slot_handoff_seq = flux.slot_handoff_seq;
+            slot.sink_claim_confirmed = false;
+            slot.in_flight = false;
+            slot.active_lease_id = 0ULL;
+            slot.acquired_utc_ms = 0LL;
+        }
+    }
+    return Status::Ok();
+}
+
 Status PermitField::update_demand(const PermitDemand& demand) {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!is_valid_ballot_node_id(demand.node_id)) {
         return Status::Error(StatusCode::InvalidArgument);
+    }
+    if (fenced_peers_.find(demand.node_id) != fenced_peers_.end()) {
+        return Status::Error(StatusCode::StaleGeneration);
     }
     auto [it, inserted] = peer_demands_.emplace(demand.node_id, demand);
     if (!inserted && demand.local_permit_turn > it->second.local_permit_turn) {
@@ -214,7 +230,8 @@ std::optional<NodeId> PermitField::select_demand_transfer_target() const {
     std::optional<NodeId> best_node;
     uint32_t best_wanted = 0U;
     for (const auto& [node_id, demand] : peer_demands_) {
-        if (node_id == config_.local_node_id || demand.wanted_permits == 0U) {
+        if (node_id == config_.local_node_id || demand.wanted_permits == 0U ||
+            fenced_peers_.find(node_id) != fenced_peers_.end()) {
             continue;
         }
         if (!best_node.has_value() || demand.wanted_permits > best_wanted ||
@@ -235,7 +252,8 @@ Result<PermitFluxRecord> PermitField::transfer_idle_slot_to_highest_demand() {
     std::optional<NodeId> best_node;
     uint32_t best_wanted = 0U;
     for (const auto& [node_id, demand] : peer_demands_) {
-        if (node_id == config_.local_node_id || demand.wanted_permits == 0U) {
+        if (node_id == config_.local_node_id || demand.wanted_permits == 0U ||
+            fenced_peers_.find(node_id) != fenced_peers_.end()) {
             continue;
         }
         if (!best_node.has_value() || demand.wanted_permits > best_wanted ||
@@ -268,12 +286,21 @@ Result<PermitFluxRecord> PermitField::transfer_idle_slot_to_highest_demand() {
             slot.in_flight = false;
             slot.active_lease_id = 0ULL;
             slot.acquired_utc_ms = 0LL;
+            if (const auto demand_it = peer_demands_.find(target);
+                demand_it != peer_demands_.end() && demand_it->second.wanted_permits > 0U) {
+                --demand_it->second.wanted_permits;
+            }
             return {PermitFluxRecord{config_.local_node_id, target, slot.slot_id, new_gen,
                                      new_handoff, local_turn_},
                     Status::Ok()};
         }
     }
     return {{}, Status::Error(StatusCode::NoPermitAvailable)};
+}
+
+void PermitField::clear_fenced_peer(NodeId node_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    fenced_peers_.erase(node_id);
 }
 
 Result<NodeId> PermitField::select_takeover_owner(
@@ -342,6 +369,10 @@ std::vector<PermitFluxRecord> PermitField::fence_failed_node(NodeId failed_node_
     if (filtered_alive.empty()) {
         return reclaimed;
     }
+
+    // Purge cached demand from the fenced peer and block re-entry until confirmed rejoin.
+    peer_demands_.erase(failed_node_id);
+    fenced_peers_.insert(failed_node_id);
 
     for (auto& slot : slots_) {
         if (slot.owner_node_id != failed_node_id) {

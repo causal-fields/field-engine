@@ -18,9 +18,10 @@ namespace {
 
 bool validate_lease_record(const OwnershipLeaseRecord& lease) noexcept {
     if (lease.owner_node_id == kInvalidNodeId) {
-        return lease.epoch_gen == 0ULL;
+        return lease.epoch_gen == 0ULL && lease.bucket_id == 0ULL;
     }
-    return is_valid_ballot_node_id(lease.owner_node_id) &&
+    return lease.bucket_id != 0ULL &&
+           is_valid_ballot_node_id(lease.owner_node_id) &&
            ballot_owner(lease.epoch_gen) == lease.owner_node_id;
 }
 
@@ -234,14 +235,14 @@ Status StateField::join_slab(const FieldSlab& slab) {
 
     for (const auto& record : slab.records) {
         if (const auto* task = std::get_if<TaskRecord>(&record)) {
-            if (task->seq == 0ULL) {
+            if (task->seq == 0ULL || task->due_bucket == 0ULL) {
                 return Status::Error(StatusCode::InvalidArgument);
             }
             if (!is_bucket_pruned(task->due_bucket)) {
                 note_new_entity(task->entity_id);
             }
         } else if (const auto* revoke = std::get_if<RevokeTombstoneRecord>(&record)) {
-            if (revoke->target_seq == 0ULL) {
+            if (revoke->target_seq == 0ULL || revoke->target_due_bucket == 0ULL) {
                 return Status::Error(StatusCode::InvalidArgument);
             }
             if (!is_bucket_pruned(revoke->target_due_bucket)) {
@@ -258,7 +259,80 @@ Status StateField::join_slab(const FieldSlab& slab) {
 
     if (config_.max_active_entities > 0U &&
         cursors_.size() + new_entities.size() > config_.max_active_entities) {
-        return Status::Error(StatusCode::FragmentBufferFull);
+        // Do not let already-retirable closed & fully-settled entities (awaiting TTL/GC
+        // retirement during crash recovery of un-GC'd segments) block monotone slab replay.
+        std::unordered_map<EntityId, EntityCursorRecord> merged_cursors = cursors_;
+        std::unordered_map<EntityId, SeqNo> merged_known = known_seq_;
+        std::unordered_map<EntityId, SeqNo> max_unsettled_seq;
+        auto note_unsettled = [&](EntityId eid, SeqNo seq) {
+            auto [it, ins] = max_unsettled_seq.emplace(eid, seq);
+            if (!ins && seq > it->second) {
+                it->second = seq;
+            }
+        };
+        auto note_merged_known = [&](EntityId eid, SeqNo seq) {
+            auto [it, ins] = merged_known.emplace(eid, seq);
+            if (!ins && seq > it->second) {
+                it->second = seq;
+            }
+        };
+        for (const auto& [key, task] : pending_tasks_) {
+            (void)task;
+            note_unsettled(key.entity_id, key.seq);
+        }
+        for (const auto& [key, revoke] : revokes_) {
+            (void)revoke;
+            note_unsettled(key.entity_id, key.seq);
+        }
+        for (const auto& record : slab.records) {
+            if (const auto* cursor = std::get_if<EntityCursorRecord>(&record)) {
+                auto [it, ins] = merged_cursors.emplace(cursor->entity_id, *cursor);
+                if (!ins) {
+                    it->second = merge_cursor(it->second, *cursor);
+                }
+                note_merged_known(cursor->entity_id, cursor->settled_seq);
+            } else if (const auto* lease = std::get_if<OwnershipLeaseRecord>(&record)) {
+                if (lease->owner_node_id == kInvalidNodeId || !is_bucket_pruned(lease->bucket_id)) {
+                    for (const auto& entry : lease->known_seq_vector) {
+                        note_merged_known(entry.entity_id, entry.known_seq);
+                    }
+                }
+            } else if (const auto* wm = std::get_if<CoalesceWatermarkRecord>(&record)) {
+                note_merged_known(wm->entity_id, wm->max_seq);
+            } else if (const auto* task = std::get_if<TaskRecord>(&record)) {
+                if (!is_bucket_pruned(task->due_bucket)) {
+                    merged_cursors.emplace(task->entity_id,
+                                           EntityCursorRecord{task->entity_id, 0ULL, false, 0LL, 0LL});
+                    note_merged_known(task->entity_id, task->seq);
+                    note_unsettled(task->entity_id, task->seq);
+                } else if (task->coalescing_key != 0ULL) {
+                    note_merged_known(task->entity_id, task->seq);
+                }
+            } else if (const auto* revoke = std::get_if<RevokeTombstoneRecord>(&record)) {
+                if (!is_bucket_pruned(revoke->target_due_bucket)) {
+                    merged_cursors.emplace(
+                        revoke->entity_id,
+                        EntityCursorRecord{revoke->entity_id, 0ULL, false, 0LL, 0LL});
+                    note_merged_known(revoke->entity_id, revoke->target_seq);
+                    note_unsettled(revoke->entity_id, revoke->target_seq);
+                }
+            }
+        }
+
+        std::size_t live_active_entities = 0U;
+        for (const auto& [eid, cursor] : merged_cursors) {
+            const auto kit = merged_known.find(eid);
+            const SeqNo known = (kit == merged_known.end()) ? 0ULL : kit->second;
+            const auto uit = max_unsettled_seq.find(eid);
+            const bool has_unsettled = (uit != max_unsettled_seq.end() && uit->second > cursor.settled_seq);
+            const bool retirable = cursor.closed && !has_unsettled && cursor.settled_seq >= known;
+            if (!retirable) {
+                ++live_active_entities;
+            }
+        }
+        if (live_active_entities > config_.max_active_entities) {
+            return Status::Error(StatusCode::FragmentBufferFull);
+        }
     }
 
     auto index_task = [&](const TaskRecord& task) {
@@ -332,6 +406,9 @@ Status StateField::join_slab(const FieldSlab& slab) {
             absorb_watermark(*wm);
         } else if (const auto* task = std::get_if<TaskRecord>(&record)) {
             if (is_bucket_pruned(task->due_bucket)) {
+                if (task->coalescing_key != 0ULL) {
+                    absorb_watermark(project_watermark(*task));
+                }
                 continue;
             }
             ensure_cursor(task->entity_id);
@@ -491,7 +568,7 @@ Status StateField::join_slab(const FieldSlab& slab) {
 
 Status StateField::submit_task(const TaskRecord& task, UtcMs now_utc_ms) {
     (void)now_utc_ms;
-    if (task.seq == 0ULL) {
+    if (task.seq == 0ULL || task.due_bucket == 0ULL) {
         return Status::Error(StatusCode::InvalidArgument);
     }
     if (confirmed_gc_watermark_ > 0ULL && task.due_bucket <= confirmed_gc_watermark_) {
@@ -503,7 +580,7 @@ Status StateField::submit_task(const TaskRecord& task, UtcMs now_utc_ms) {
 }
 
 Status StateField::submit_revoke(const RevokeTombstoneRecord& revoke) {
-    if (revoke.target_seq == 0ULL) {
+    if (revoke.target_seq == 0ULL || revoke.target_due_bucket == 0ULL) {
         return Status::Error(StatusCode::InvalidArgument);
     }
     if (confirmed_gc_watermark_ > 0ULL && revoke.target_due_bucket <= confirmed_gc_watermark_) {
@@ -721,7 +798,7 @@ std::size_t StateField::prune_settled_buckets(BucketId sink_confirmed_gc_waterma
         }
     }
 
-    std::vector<EntityId> retired_entities;
+    std::unordered_map<EntityId, SeqNo> retired_settled;
     for (auto it = cursors_.begin(); it != cursors_.end();) {
         const EntityId eid = it->first;
         const EntityCursorRecord& cursor = it->second;
@@ -730,7 +807,7 @@ std::size_t StateField::prune_settled_buckets(BucketId sink_confirmed_gc_waterma
         if (cursor.closed && now_utc_ms >= cursor.retire_after_utc_ms &&
             unsettled_entities.find(eid) == unsettled_entities.end() &&
             cursor.settled_seq >= known) {
-            retired_entities.push_back(eid);
+            retired_settled.emplace(eid, cursor.settled_seq);
             it = cursors_.erase(it);
             ++pruned;
         } else {
@@ -738,18 +815,34 @@ std::size_t StateField::prune_settled_buckets(BucketId sink_confirmed_gc_waterma
         }
     }
 
-    if (!retired_entities.empty()) {
-        const std::unordered_set<EntityId> retired_set(retired_entities.begin(),
-                                                       retired_entities.end());
-        for (EntityId eid : retired_entities) {
+    if (!retired_settled.empty()) {
+        for (const auto& [eid, settled] : retired_settled) {
+            (void)settled;
             known_seq_.erase(eid);
         }
         for (auto it = coalesce_watermarks_.begin(); it != coalesce_watermarks_.end();) {
-            if (retired_set.find(it->first.entity_id) != retired_set.end()) {
+            if (retired_settled.find(it->first.entity_id) != retired_settled.end()) {
                 it = coalesce_watermarks_.erase(it);
                 ++pruned;
             } else {
                 ++it;
+            }
+        }
+        // Scrub retired entities from surviving leases so subsequent snapshots/handoffs
+        // cannot resurrect retired known_seq_ entries.
+        for (auto& [bucket_id, lease] : bucket_leases_) {
+            (void)bucket_id;
+            auto& vec = lease.known_seq_vector;
+            const std::size_t old_size = vec.size();
+            vec.erase(std::remove_if(vec.begin(), vec.end(),
+                                     [&](const EntityKnownSeq& entry) {
+                                         const auto rit = retired_settled.find(entry.entity_id);
+                                         return rit != retired_settled.end() &&
+                                                entry.known_seq <= rit->second;
+                                     }),
+                      vec.end());
+            if (vec.size() < old_size) {
+                pruned += (old_size - vec.size());
             }
         }
     }
@@ -991,6 +1084,41 @@ BucketId StateField::confirmed_gc_watermark() const noexcept {
 
 void StateField::set_confirmed_gc_watermark(BucketId sink_confirmed_gc_watermark) noexcept {
     confirmed_gc_watermark_ = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
+}
+
+void StateField::enforce_gc_watermark(BucketId sink_confirmed_gc_watermark) {
+    confirmed_gc_watermark_ = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
+    if (confirmed_gc_watermark_ == 0ULL) {
+        return;
+    }
+    for (auto it = pending_tasks_.begin(); it != pending_tasks_.end();) {
+        if (it->second.due_bucket <= confirmed_gc_watermark_) {
+            const auto idx_it = task_id_index_.find(it->second.task_id);
+            if (idx_it != task_id_index_.end()) {
+                idx_it->second.erase(it->first);
+                if (idx_it->second.empty()) {
+                    task_id_index_.erase(idx_it);
+                }
+            }
+            it = pending_tasks_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = revokes_.begin(); it != revokes_.end();) {
+        if (it->second.target_due_bucket <= confirmed_gc_watermark_) {
+            it = revokes_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = bucket_leases_.begin(); it != bucket_leases_.end();) {
+        if (it->first <= confirmed_gc_watermark_) {
+            it = bucket_leases_.erase(it);
+        } else {
+            ++it;
+        }
+    }
 }
 
 std::vector<EntitySeqKey> StateField::lookup_task_id(TaskId task_id) const {

@@ -254,11 +254,12 @@ public:
     // (when start_as_observer == false after replaying all disk slabs into StateField and
     // PermitField). Syncs bucket_leases_ from state.all_bucket_leases(), updates
     // local_epoch_gen_ monotonically from recovered leases/local node ownership (preventing
-    // empty leases or sender_epoch_gen == 0 after disk crash recovery), and restores
-    // confirmed_gc_watermark_ = max(confirmed_gc_watermark_, sink_confirmed_gc_watermark).
-    [[nodiscard]] Status restore_recovered_state(const StateField& state,
+    // empty leases or sender_epoch_gen == 0 after disk crash recovery), restores
+    // confirmed_gc_watermark_ = max(confirmed_gc_watermark_, sink_confirmed_gc_watermark),
+    // and enforces the confirmed GC watermark floor on StateField.
+    [[nodiscard]] Status restore_recovered_state(StateField& state,
                                                  BucketId sink_confirmed_gc_watermark);
-    [[nodiscard]] Status restore_recovered_state(const StateField& state,
+    [[nodiscard]] Status restore_recovered_state(StateField& state,
                                                  const PermitField& permits,
                                                  BucketId sink_confirmed_gc_watermark);
 

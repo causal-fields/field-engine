@@ -74,6 +74,7 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
         ballot_owner(fence.owner_gen) != fence.owner_node_id ||
         ballot_owner(fence.permit_slot_gen) != fence.owner_node_id ||
         task.seq == 0ULL ||
+        fence.bucket_id == 0ULL ||
         fence.bucket_id != task.due_bucket) {
         return make_result(StatusCode::InvalidArgument, TerminalOutcome::Pending);
     }
@@ -178,6 +179,31 @@ SinkArbitrationResult InMemoryLinearizableSink::complete_execute(const TaskRecor
                                  settled};
 }
 
+void InMemoryLinearizableSink::rollback_in_flight(const EntitySeqKey& key,
+                                                  SlotId slot_id) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    sink_active_.erase(key);
+    if (const auto bucket_it = active_task_bucket_.find(key);
+        bucket_it != active_task_bucket_.end()) {
+        const BucketId active_bucket = bucket_it->second;
+        active_task_bucket_.erase(bucket_it);
+        if (const auto cnt_it = bucket_in_flight_count_.find(active_bucket);
+            cnt_it != bucket_in_flight_count_.end()) {
+            if (cnt_it->second <= 1U) {
+                bucket_in_flight_count_.erase(cnt_it);
+            } else {
+                --cnt_it->second;
+            }
+        }
+    }
+    if (const auto slot_it = slots_.find(slot_id);
+        slot_it != slots_.end() &&
+        slot_it->second.in_flight_task.has_value() &&
+        *slot_it->second.in_flight_task == key) {
+        slot_it->second.in_flight_task.reset();
+    }
+}
+
 SinkArbitrationResult InMemoryLinearizableSink::try_execute(const TaskRecord& task,
                                                             const SinkFenceToken& fence,
                                                             UtcMs now_utc_ms) {
@@ -185,6 +211,19 @@ SinkArbitrationResult InMemoryLinearizableSink::try_execute(const TaskRecord& ta
     if (!begin_res.status.ok()) {
         return begin_res;
     }
+
+    struct InFlightRollbackGuard {
+        InMemoryLinearizableSink* sink;
+        EntitySeqKey key;
+        SlotId slot_id;
+        bool active{true};
+        ~InFlightRollbackGuard() noexcept {
+            if (active) {
+                sink->rollback_in_flight(key, slot_id);
+            }
+        }
+    };
+    InFlightRollbackGuard guard{this, EntitySeqKey{task.entity_id, task.seq}, fence.permit_slot_id};
 
     InFlightHook hook_copy;
     {
@@ -195,6 +234,7 @@ SinkArbitrationResult InMemoryLinearizableSink::try_execute(const TaskRecord& ta
         hook_copy(task, fence);
     }
 
+    guard.active = false;
     return complete_execute(task, fence);
 }
 
@@ -219,6 +259,7 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
     if (!is_valid_ballot_node_id(fence.owner_node_id) ||
         ballot_owner(fence.owner_gen) != fence.owner_node_id ||
         revoke.target_seq == 0ULL ||
+        fence.bucket_id == 0ULL ||
         fence.bucket_id != revoke.target_due_bucket) {
         return make_result(StatusCode::InvalidArgument, TerminalOutcome::Pending);
     }
@@ -266,6 +307,23 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
                                  sink_gc_watermark_,
                                  cur_sgen,
                                  settled};
+}
+
+Status InMemoryLinearizableSink::fence_bucket(BucketId bucket_id, EpochGen new_owner_gen) {
+    if (bucket_id == 0ULL || !is_valid_ballot_node_id(ballot_owner(new_owner_gen))) {
+        return Status::Error(StatusCode::InvalidArgument);
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (bucket_id <= sink_gc_watermark_) {
+        return Status::Error(StatusCode::BelowGcWatermark);
+    }
+    const auto it = sink_bucket_gen_.find(bucket_id);
+    const EpochGen cur_gen = (it == sink_bucket_gen_.end()) ? 0ULL : it->second;
+    if (new_owner_gen < cur_gen) {
+        return Status::Error(StatusCode::StaleGeneration);
+    }
+    sink_bucket_gen_[bucket_id] = std::max(cur_gen, new_owner_gen);
+    return Status::Ok();
 }
 
 Status InMemoryLinearizableSink::advance_gc_watermark(BucketId new_watermark, EpochGen owner_gen) {
