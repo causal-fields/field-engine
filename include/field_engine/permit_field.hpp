@@ -11,24 +11,26 @@
 namespace field_engine {
 
 struct PermitFieldConfig {
-    NodeId local_node_id{0};
+    // Valid node IDs MUST satisfy is_valid_ballot_node_id() ([1, 0xFFFF]);
+    // kInvalidNodeId (0) is reserved as unassigned sentinel and rejected by validation.
+    NodeId local_node_id{kInvalidNodeId};
     uint32_t c_max{16U};
     int64_t zombie_lease_ttl_ms{5000LL};
     // Deterministic initial cluster membership used to partition slots [0, c_max)
     // via slot_id % sorted_members.size() so total initial permits equal c_max
-    // (zero N * CMax inflation).
+    // (zero N * CMax inflation). Every member ID MUST satisfy is_valid_ballot_node_id().
     std::vector<NodeId> initial_member_nodes{};
 };
 
 struct PermitSlotLease {
     SlotId slot_id{0};
     SlotGen slot_gen{0};
-    NodeId owner_node_id{0};
+    NodeId owner_node_id{kInvalidNodeId};
     UtcMs acquired_utc_ms{0};
 };
 
 struct PermitDemand {
-    NodeId node_id{0};
+    NodeId node_id{kInvalidNodeId};
     uint32_t wanted_permits{0};
     PermitTurn local_permit_turn{0};
 };
@@ -100,7 +102,7 @@ private:
         SlotId slot_id{0};
         SlotGen slot_gen{0};
         uint64_t slot_handoff_seq{0};
-        NodeId owner_node_id{0};
+        NodeId owner_node_id{kInvalidNodeId};
         bool in_flight{false};
         bool sink_claim_confirmed{false};
         UtcMs acquired_utc_ms{0};

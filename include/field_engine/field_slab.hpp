@@ -22,6 +22,7 @@ enum class SlabRecordType : uint8_t {
     EntityCursor = 3,
     OwnershipLease = 4,
     PermitFlux = 5,
+    CoalesceWatermark = 6,
 };
 
 // Fixed 64-byte header shared identically across RAM snapshots, append-only
@@ -30,11 +31,12 @@ enum class SlabRecordType : uint8_t {
 // multi-byte integers are serialized in canonical little-endian order.
 // header_crc32c covers the 64-byte serialized header with header_crc32c ([48..51])
 // zero-filled. payload_crc32c covers the packed TLV record array ([0..payload_bytes-1]).
+// origin_node_id must satisfy is_valid_ballot_node_id() ([1, 0xFFFF]) on encoded slabs.
 struct FieldSlabHeader {
     std::array<uint8_t, 4> magic{kFieldSlabMagic};
     uint16_t version{kFieldSlabFormatVersion};
     uint16_t flags{0};
-    NodeId origin_node_id{0};
+    NodeId origin_node_id{kInvalidNodeId};
     uint8_t lane_id{static_cast<uint8_t>(HorizonLane::Near)};
     std::array<uint8_t, 3> reserved0{0, 0, 0};
     SlabSeq slab_seq{0};
@@ -74,6 +76,8 @@ struct TaskRecord {
 };
 
 // Monotone revocation tombstone targeting (entity_id, target_seq) in target_due_bucket.
+// Note: auto-generated RevokeReason::SupersededByCoalesce tombstones MUST set deterministic
+// revoked_at_utc_ms = 0 so independent coalescing across nodes yields byte-identical joins.
 struct RevokeTombstoneRecord {
     EntityId entity_id{0};
     SeqNo target_seq{0};
@@ -97,36 +101,75 @@ struct EntityKnownSeq {
 };
 
 // Per-bucket ownership lease carrying a strictly totally ordered node-disjoint
-// ballot epoch_gen = (round << 16) | owner_node_id.
+// ballot epoch_gen = (round << 16) | owner_node_id (1 <= owner_node_id <= 0xFFFF;
+// kInvalidNodeId = 0 is reserved strictly as unassigned sentinel).
 // Join rule: ownership takes max(epoch_gen); known_seq_vector merges component-wise
 // via max() UNCONDITIONALLY across ALL generations.
 struct OwnershipLeaseRecord {
     BucketId bucket_id{0};
-    NodeId owner_node_id{0};
+    NodeId owner_node_id{kInvalidNodeId};
     EpochGen epoch_gen{0};
     std::vector<EntityKnownSeq> known_seq_vector{};
 };
 
 // Per-slot conserved permit transfer/reclaim record.
-// slot_gen encodes (round << 16) | to_node_id.
+// slot_gen encodes (round << 16) | to_node_id (1 <= to_node_id <= 0xFFFF).
 // slot_handoff_seq is strictly incremented by the current slot holder prior to
 // durable flush and transfer. Join merges strictly by lexicographic max of
 // (slot_gen, slot_handoff_seq).
 struct PermitFluxRecord {
-    NodeId from_node_id{0};
-    NodeId to_node_id{0};
+    NodeId from_node_id{kInvalidNodeId};
+    NodeId to_node_id{kInvalidNodeId};
     SlotId slot_id{0};
     SlotGen slot_gen{0};
     uint64_t slot_handoff_seq{0};
     PermitTurn local_permit_turn{0};
 };
 
+// Monotone per-(entity_id, coalescing_key) watermark record carried directly inside
+// FieldSlab so join_slabs preserves strict associativity (A U B) U C == A U (B U C)
+// even when an intermediate TaskRecord B is explicitly revoked by C, and so crash
+// recovery / GC residue re-absorption never lose hot-key coalescing history.
+// Join rule: lexicographic max of (max_coalesce_version, max_seq, max_task_id).
+struct CoalesceWatermarkRecord {
+    EntityId entity_id{0};
+    CoalescingKey coalescing_key{0};
+    uint64_t max_coalesce_version{0};
+    SeqNo max_seq{0};
+    TaskId max_task_id{0};
+
+    [[nodiscard]] constexpr bool operator==(const CoalesceWatermarkRecord&) const noexcept =
+        default;
+};
+
+[[nodiscard]] constexpr bool coalesce_watermark_precedes(
+    const CoalesceWatermarkRecord& lhs,
+    const CoalesceWatermarkRecord& rhs) noexcept {
+    if (lhs.max_coalesce_version != rhs.max_coalesce_version) {
+        return lhs.max_coalesce_version < rhs.max_coalesce_version;
+    }
+    if (lhs.max_seq != rhs.max_seq) {
+        return lhs.max_seq < rhs.max_seq;
+    }
+    return lhs.max_task_id < rhs.max_task_id;
+}
+
+[[nodiscard]] constexpr CoalesceWatermarkRecord merge_coalesce_watermark(
+    const CoalesceWatermarkRecord& lhs,
+    const CoalesceWatermarkRecord& rhs) noexcept {
+    return coalesce_watermark_precedes(lhs, rhs) ? rhs : lhs;
+}
+
 using SlabRecord = std::variant<
     TaskRecord,
     RevokeTombstoneRecord,
     EntityCursorRecord,
     OwnershipLeaseRecord,
-    PermitFluxRecord>;
+    PermitFluxRecord,
+    CoalesceWatermarkRecord>;
+
+static_assert(std::variant_size_v<SlabRecord> == 6U,
+              "SlabRecord must carry all 6 canonical FieldSlab record types");
 
 struct FieldSlab {
     FieldSlabHeader header{};

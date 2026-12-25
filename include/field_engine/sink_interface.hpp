@@ -15,8 +15,9 @@ enum class TerminalOutcome : uint8_t {
 
 // Fence token presented to the linearizable downstream sink on every terminal transition.
 // Both owner_gen and permit_slot_gen encode strictly totally ordered node-disjoint ballots:
-//   (round << 16) | owner_node_id
+//   (round << 16) | owner_node_id, with 1 <= owner_node_id <= 0xFFFF (kInvalidNodeId = 0 rejected).
 // The sink MUST enforce atomically:
+//   0. is_valid_ballot_node_id(owner_node_id) (kInvalidNodeId = 0 is strictly rejected)
 //   1. bucket_id > sink_gc_watermark
 //   2. ballot_owner(owner_gen) == owner_node_id && owner_gen >= sink_bucket_gen[bucket_id]
 //      (per-bucket fencing: single-bucket failover never rejects unrelated buckets)
@@ -27,7 +28,7 @@ enum class TerminalOutcome : uint8_t {
 //   5. On try_revoke: target (entity_id, seq) is NOT currently in-flight (not in sink_active)
 //      and is still Pending.
 struct SinkFenceToken {
-    NodeId owner_node_id{0};
+    NodeId owner_node_id{kInvalidNodeId};
     EpochGen owner_gen{0};
     BucketId bucket_id{0};
     SlotId permit_slot_id{0};
@@ -35,16 +36,19 @@ struct SinkFenceToken {
 };
 
 // Per-slot linearizable state tracked atomically by the downstream sink.
+// Unclaimed slot sentinel is {owner_node_id = kInvalidNodeId (0), slot_gen = 0};
+// because valid node IDs are in [1, 0xFFFF], any valid node's slot_gen is strictly non-zero
+// and never collides with the unclaimed sentinel.
 struct SinkSlotState {
     SlotId slot_id{0};
-    NodeId owner_node_id{0};
+    NodeId owner_node_id{kInvalidNodeId};
     SlotGen slot_gen{0};
     std::optional<EntitySeqKey> in_flight_task{};
 };
 
 struct SinkSlotClaimResult {
     Status status{};
-    NodeId observed_owner_node_id{0};
+    NodeId observed_owner_node_id{kInvalidNodeId};
     SlotGen observed_slot_gen{0};
     bool slot_busy_in_flight{false};
 };
@@ -69,7 +73,9 @@ public:
     virtual ~SinkInterface() = default;
 
     // Atomically claim or take over ownership of a single permit slot at new_slot_gen.
-    // Must enforce ballot_owner(new_slot_gen) == new_owner and new_slot_gen > slot.slot_gen
+    // Must enforce is_valid_ballot_node_id(new_owner) (1 <= new_owner <= 0xFFFF;
+    // kInvalidNodeId = 0 rejected with StatusCode::InvalidArgument),
+    // ballot_owner(new_slot_gen) == new_owner, and new_slot_gen > slot.slot_gen
     // (or idempotent repeat of the same owner and gen). If this specific slot currently
     // has an active in-flight execution/lease, returns StatusCode::InFlightConflict so the
     // caller waits ONLY for this affected slot — NEVER a global drain.

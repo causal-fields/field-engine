@@ -57,7 +57,7 @@ struct UdpFrameHeader {
     uint16_t version{kUdpProtocolVersion};
     uint8_t kind{static_cast<uint8_t>(UdpMessageKind::Heartbeat)};
     uint8_t flags{0};
-    NodeId sender_node_id{0};
+    NodeId sender_node_id{kInvalidNodeId};
     uint32_t payload_bytes{0};
     uint64_t sender_boot_id{0};
     uint64_t packet_seq{0};
@@ -111,7 +111,7 @@ struct FragmentReassemblyConfig {
 };
 
 struct ReassemblyKey {
-    NodeId sender_node_id{0};
+    NodeId sender_node_id{kInvalidNodeId};
     uint64_t sender_boot_id{0};
     uint64_t slab_id{0};
 
@@ -169,10 +169,14 @@ private:
 };
 
 // Verified state snapshot required to transition a cold-restarted node from
-// ColdStartObserver to ActiveParticipant without epoch/watermark/ledger amnesia.
+// ColdStartObserver to ActiveParticipant without epoch, watermark, task, revoke,
+// coalesce watermark, cursor, lease, or permit ledger amnesia.
 struct ObserverBootstrapSnapshot {
     EpochGen observed_epoch_gen{0};
     BucketId observed_gc_watermark{0};
+    std::vector<TaskRecord> unsettled_tasks{};
+    std::vector<RevokeTombstoneRecord> unsettled_revokes{};
+    std::vector<CoalesceWatermarkRecord> active_coalesce_watermarks{};
     std::vector<EntityKnownSeq> known_seq_vector{};
     std::vector<EntityCursorRecord> active_cursors{};
     std::vector<OwnershipLeaseRecord> bucket_leases{};
@@ -181,7 +185,9 @@ struct ObserverBootstrapSnapshot {
 };
 
 struct SyncProtocolConfig {
-    NodeId local_node_id{0};
+    // Valid node IDs MUST satisfy is_valid_ballot_node_id() ([1, 0xFFFF]);
+    // kInvalidNodeId (0) is reserved as unassigned sentinel and rejected by validation.
+    NodeId local_node_id{kInvalidNodeId};
     uint64_t local_boot_id{1U};
     std::array<uint8_t, 32U> shared_hmac_key{};
     int64_t heartbeat_interval_ms{200LL};
@@ -201,8 +207,10 @@ struct SyncProtocolConfig {
 // - Suspect-Probe-Fence failover carrying full known_seq vectors & node-disjoint ballots
 // - Contiguous global GC watermark aggregation across all un-fenced peers
 // - Non-bypassable Cold-Start Observer Guard with explicit initial-cluster bring-up path
+// - Durable disk crash-recovery state injection and inbound slab lease synchronization
 class SyncCoordinator {
 public:
+    // config.local_node_id MUST satisfy is_valid_ballot_node_id() ([1, 0xFFFF]).
     explicit SyncCoordinator(SyncProtocolConfig config, bool start_as_observer);
 
     [[nodiscard]] NodeRoleState role_state() const noexcept;
@@ -213,10 +221,34 @@ public:
     [[nodiscard]] Status bootstrap_initial_cluster(BucketId initial_gc_watermark = 0);
 
     // Transition a cold-restarted node from ColdStartObserver to ActiveParticipant ONLY
-    // after absorbing verified known_seq, active cursors, bucket leases, and permit ledgers.
+    // after absorbing all 7 verified state components via monotone join (⊔):
+    //   1. unsettled_tasks
+    //   2. unsettled_revokes
+    //   3. active_coalesce_watermarks
+    //   4. known_seq_vector
+    //   5. active_cursors
+    //   6. bucket_leases (into both StateField and SyncCoordinator::bucket_leases_)
+    //   7. permit_flux_ledger (into PermitField)
+    // Also advances local_epoch_gen_ and confirmed_gc_watermark_ monotonically before
+    // promoting role_state_ to ActiveParticipant.
     [[nodiscard]] Status complete_observer_bootstrap(const ObserverBootstrapSnapshot& snapshot,
                                                      StateField& state,
                                                      PermitField& permits);
+
+    // Inject durable state recovered from SlabFileBackend::recover(...) into SyncCoordinator
+    // (when start_as_observer == false after replaying all disk slabs into StateField and
+    // PermitField). Syncs bucket_leases_ from state.all_bucket_leases(), updates
+    // local_epoch_gen_ monotonically from recovered leases/local node ownership (preventing
+    // empty leases or sender_epoch_gen == 0 after disk crash recovery), and restores
+    // confirmed_gc_watermark_ = max(confirmed_gc_watermark_, sink_confirmed_gc_watermark).
+    [[nodiscard]] Status restore_recovered_state(const StateField& state,
+                                                 BucketId sink_confirmed_gc_watermark);
+
+    // Absorb all OwnershipLeaseRecord entries from an inbound or recovered FieldSlab into
+    // SyncCoordinator::bucket_leases_ using max(epoch_gen) ownership and unconditional
+    // component-wise max(known_seq_vector), advancing local_epoch_gen_ monotonically so
+    // SyncCoordinator and StateField remain strictly aligned.
+    [[nodiscard]] Status absorb_slab_leases(const FieldSlab& slab);
 
     // Unconditionally enforce append_slab -> storage.flush_and_sync() -> MTU-bounded
     // fragmented authenticated datagrams before returning frames to the UDP socket layer.

@@ -29,18 +29,6 @@ struct StateFieldConfig {
     std::size_t max_active_entities{1000000U};
 };
 
-// Monotone per-(entity_id, coalescing_key) watermark guaranteeing commutative,
-// associative, idempotent hot-key coalescing without causal seq deadlocks.
-// Whenever a higher (coalesce_version, task_id) supersedes an earlier (entity_id, seq),
-// the superseded (entity_id, seq) is deterministically converted into a
-// RevokeTombstoneRecord (RevokeReason::SupersededByCoalesce) and settled in
-// seq-1 -> seq order through SinkInterface::try_revoke.
-struct CoalesceWatermark {
-    uint64_t max_coalesce_version{0};
-    SeqNo max_seq{0};
-    TaskId max_task_id{0};
-};
-
 // Reproducible UTC periodic slot key builder: "sched:<job_id>:<utc_slot_ts>".
 [[nodiscard]] std::string format_periodic_slot_key(const std::string& job_id, UtcMs utc_slot_ts);
 [[nodiscard]] TaskId derive_periodic_task_id(const std::string& job_id, UtcMs utc_slot_ts) noexcept;
@@ -51,13 +39,30 @@ struct CoalesceWatermark {
 //
 // Primary indexing: (EntityId, SeqNo) with TaskId as secondary index.
 // Same-(EntityId, SeqNo) ties break deterministically by (coalesce_version, task_id) max.
+//
+// Associative hot-key coalescing invariants:
+//   - Absorbing a TaskRecord with coalescing_key != 0 projects/updates the corresponding
+//     CoalesceWatermarkRecord for (entity_id, coalescing_key) via lexicographic max of
+//     (max_coalesce_version, max_seq, max_task_id).
+//   - Absorbing a CoalesceWatermarkRecord directly merges via lexicographic max of
+//     (max_coalesce_version, max_seq, max_task_id) and supersedes any lower-version
+//     pending (entity_id, seq) under the same (entity_id, coalescing_key).
+//   - Every auto-generated RevokeTombstoneRecord with RevokeReason::SupersededByCoalesce
+//     MUST set deterministic revoked_at_utc_ms = 0 so two nodes independently coalescing
+//     produce byte-identical semilattice join results.
+//   - Active CoalesceWatermarkRecord entries are retired together with EntityCursorRecord
+//     closure once retire_after_utc_ms elapses and all tasks for that entity have settled.
 class StateField {
 public:
     explicit StateField(StateFieldConfig config = {});
 
     // Monotone semilattice absorption of a FieldSlab from RAM, Disk, or Peer.
-    // OwnershipLeaseRecord merges known_seq_vector component-wise via max()
-    // UNCONDITIONALLY across ALL generations while ownership takes max(epoch_gen).
+    // - TaskRecord with coalescing_key != 0 projects/updates CoalesceWatermarkRecord;
+    // - CoalesceWatermarkRecord merges via lexicographic max of
+    //   (max_coalesce_version, max_seq, max_task_id) and supersedes lower pending tasks
+    //   with deterministic SupersededByCoalesce tombstones (revoked_at_utc_ms = 0);
+    // - OwnershipLeaseRecord merges known_seq_vector component-wise via max()
+    //   UNCONDITIONALLY across ALL generations while ownership takes max(epoch_gen).
     [[nodiscard]] Status join_slab(const FieldSlab& slab);
 
     // Submit a task into the state field (validates seq >= 1 and applies
@@ -67,8 +72,8 @@ public:
     // Record a monotone revoke tombstone suppressing matching pending (entity_id, target_seq).
     [[nodiscard]] Status submit_revoke(const RevokeTombstoneRecord& revoke);
 
-    // Mark an entity closed so its cursor can retire after retire_after_utc_ms
-    // once all in-flight tasks for that entity have settled.
+    // Mark an entity closed so its cursor and associated CoalesceWatermarkRecord entries
+    // can retire together after retire_after_utc_ms once all tasks for that entity settle.
     // Returns the updated EntityCursorRecord so callers persist and replicate it in a FieldSlab.
     [[nodiscard]] Result<EntityCursorRecord> close_entity(EntityId entity_id, UtcMs now_utc_ms);
 
@@ -113,11 +118,30 @@ public:
     // Lookup current absorbed ownership lease for bucket_id.
     [[nodiscard]] std::optional<OwnershipLeaseRecord> lease_for(BucketId bucket_id) const;
 
-    // Export all absorbed bucket leases, active/closing cursors, and known_seq vectors
-    // for fence handoffs, persistence, and observer bootstrap.
+    // Export all unsettled pending tasks, unsettled revokes, active coalesce watermarks,
+    // absorbed bucket leases, active/closing cursors, and known_seq vectors for
+    // GC residue re-absorption, persistence, fence handoffs, and observer bootstrap.
+    [[nodiscard]] std::vector<TaskRecord> unsettled_tasks() const;
+    [[nodiscard]] std::vector<RevokeTombstoneRecord> unsettled_revokes() const;
+    [[nodiscard]] std::vector<CoalesceWatermarkRecord> active_coalesce_watermarks() const;
     [[nodiscard]] std::vector<OwnershipLeaseRecord> all_bucket_leases() const;
     [[nodiscard]] std::vector<EntityCursorRecord> active_cursors() const;
     [[nodiscard]] std::vector<EntityKnownSeq> known_seq_vector() const;
+
+    // Export a self-contained FieldSlab snapshot carrying unsettled tasks, unsettled
+    // revokes, active coalesce watermarks, active/closing entity cursors, and absorbed
+    // bucket leases for GC residue re-absorption, disk snapshot compaction, and
+    // observer bootstrap. Requires is_valid_ballot_node_id(origin_node_id).
+    // When [min_bucket, max_bucket] bounds are supplied (min_bucket <= max_bucket),
+    // filters bucket-scoped task/revoke/lease records to that range while retaining
+    // required cursors and active coalesce watermarks for live entities.
+    [[nodiscard]] Result<FieldSlab> export_snapshot_slab(
+        NodeId origin_node_id,
+        HorizonLane lane,
+        SlabSeq slab_seq,
+        UtcMs created_utc_ms,
+        std::optional<BucketId> min_bucket = std::nullopt,
+        std::optional<BucketId> max_bucket = std::nullopt) const;
 
     [[nodiscard]] std::size_t active_entity_count() const noexcept;
     [[nodiscard]] BucketId bucket_for_utc_ms(UtcMs utc_ms) const noexcept;
@@ -130,7 +154,7 @@ private:
     std::unordered_map<EntitySeqKey, TaskRecord, EntitySeqKeyHash> pending_tasks_{};
     std::unordered_map<EntitySeqKey, RevokeTombstoneRecord, EntitySeqKeyHash> revokes_{};
     std::unordered_map<TaskId, EntitySeqKey> task_id_index_{};
-    std::unordered_map<CoalesceGroupKey, CoalesceWatermark, CoalesceGroupKeyHash>
+    std::unordered_map<CoalesceGroupKey, CoalesceWatermarkRecord, CoalesceGroupKeyHash>
         coalesce_watermarks_{};
 };
 

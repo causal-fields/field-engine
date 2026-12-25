@@ -22,20 +22,31 @@ using UtcMs = int64_t;
 
 // Strictly totally ordered node-disjoint ballot encoding for EpochGen and SlotGen:
 //   ballot = (round << 16) | owner_node_id
-// Distinct nodes can never produce an equal ballot at the same round (zero same-gen ties).
+// Valid owner_node_id range is [1, 0xFFFF]; kInvalidNodeId (0) is reserved strictly
+// as the unclaimed/unassigned sentinel so valid node IDs never collide with an
+// unclaimed sink slot sentinel {owner_node_id = 0, slot_gen = 0}.
+// Distinct valid nodes can never produce an equal ballot at the same round (zero ties),
+// and any ballot for a valid node is guaranteed strictly non-zero even at round 0.
+inline constexpr NodeId kInvalidNodeId = 0U;
 inline constexpr unsigned kBallotOwnerShift = 16U;
 inline constexpr uint64_t kBallotOwnerMask = 0xFFFFULL;
 inline constexpr NodeId kMaxBallotNodeId = 0xFFFFU;
 inline constexpr uint64_t kMaxBallotRound = 0x0000FFFFFFFFFFFFULL;
 
 [[nodiscard]] constexpr bool is_valid_ballot_node_id(NodeId owner_node_id) noexcept {
-    return owner_node_id <= kMaxBallotNodeId;
+    return owner_node_id >= 1U && owner_node_id <= kMaxBallotNodeId;
 }
 
 [[nodiscard]] constexpr uint64_t make_ballot(uint64_t round, NodeId owner_node_id) noexcept {
     return ((round & kMaxBallotRound) << kBallotOwnerShift) |
            (static_cast<uint64_t>(owner_node_id) & kBallotOwnerMask);
 }
+
+static_assert(!is_valid_ballot_node_id(kInvalidNodeId));
+static_assert(is_valid_ballot_node_id(1U));
+static_assert(is_valid_ballot_node_id(kMaxBallotNodeId));
+static_assert(!is_valid_ballot_node_id(kMaxBallotNodeId + 1U));
+static_assert(make_ballot(0ULL, 1U) != 0ULL);
 
 [[nodiscard]] constexpr uint64_t ballot_round(uint64_t ballot) noexcept {
     return ballot >> kBallotOwnerShift;
