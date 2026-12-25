@@ -10,6 +10,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(FIELD_ENGINE_SANITIZERS "Enable AddressSanitizer and UndefinedBehaviorSanitizer" OFF)
+option(FIELD_ENGINE_WERROR "Treat compiler warnings as errors" ON)
 option(FIELD_ENGINE_BUILD_TESTS "Build unit tests when tests/CMakeLists.txt exists" ON)
 option(FIELD_ENGINE_BUILD_BENCHMARKS "Build benchmarks when benchmarks/CMakeLists.txt exists" ON)
 
@@ -22,6 +23,7 @@ target_compile_options(field_engine_warnings INTERFACE
     -Wpedantic
     -Wconversion
     -Wshadow
+    $<$<BOOL:${FIELD_ENGINE_WERROR}>:-Werror>
 )
 
 add_library(field_engine_sanitizers INTERFACE)

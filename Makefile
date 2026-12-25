@@ -1,15 +1,18 @@
 # Zero-dependency Makefile for macOS (clang++) and Linux (g++ / clang++).
 # Usage:
-#   make CXX=g++
-#   make CXX=clang++ SANITIZERS=1
-#   make CXX=g++ header-check
+#   make all
+#   make test
+#   make asan-test
+#   make header-check
+#   make CXX=g++ test
+#   make clean
 
 CXX ?= clang++
 BUILD_DIR ?= build/make
 SANITIZERS ?= 0
 OPTFLAGS ?= -O2
 
-CXXFLAGS := -std=c++20 $(OPTFLAGS) -Wall -Wextra -Wpedantic -Wconversion -Wshadow -pthread -Iinclude
+CXXFLAGS := -std=c++20 $(OPTFLAGS) -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread -Iinclude
 LDFLAGS := -pthread
 
 ifeq ($(SANITIZERS),1)
@@ -21,23 +24,34 @@ HEADERS := $(wildcard include/field_engine/*.hpp)
 SRCS := $(wildcard src/*.cpp)
 OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
 LIB := $(BUILD_DIR)/libfield_engine.a
+TEST_SRCS := $(wildcard tests/*.cpp)
+TEST_BIN := $(BUILD_DIR)/field_engine_tests
 
-.PHONY: all lib header-check clean
+.PHONY: all lib test asan-test header-check clean
 
-all: lib
+all: lib $(TEST_BIN)
 
-lib: $(OBJS)
-ifeq ($(strip $(SRCS)),)
-	@echo "No src/*.cpp files present yet (header-only scaffold stage). Run 'make header-check' to verify headers."
-else
+lib: $(LIB)
+
+$(LIB): $(OBJS)
 	@mkdir -p $(BUILD_DIR)
 	ar rcs $(LIB) $(OBJS)
 	@echo "Built $(LIB)"
-endif
 
 $(BUILD_DIR)/obj/%.o: src/%.cpp $(HEADERS)
 	@mkdir -p $(dir $@)
 	$(CXX) $(CXXFLAGS) -c $< -o $@
+
+$(TEST_BIN): $(LIB) $(TEST_SRCS) $(HEADERS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) $(TEST_SRCS) $(LIB) -o $@ $(LDFLAGS)
+	@echo "Built $(TEST_BIN)"
+
+test: $(TEST_BIN)
+	$(TEST_BIN)
+
+asan-test:
+	$(MAKE) CXX="$(CXX)" BUILD_DIR="$(BUILD_DIR)-asan" SANITIZERS=1 OPTFLAGS="-O1 -g" test
 
 header-check:
 	@for h in $(HEADERS); do \
@@ -47,4 +61,4 @@ header-check:
 	@echo "All headers passed syntax check with $(CXX)."
 
 clean:
-	rm -rf $(BUILD_DIR)
+	rm -rf $(BUILD_DIR) $(BUILD_DIR)-asan

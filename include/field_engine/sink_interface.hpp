@@ -1,6 +1,10 @@
 #pragma once
 
+#include <functional>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "field_engine/field_slab.hpp"
 #include "field_engine/types.hpp"
@@ -114,6 +118,62 @@ public:
     [[nodiscard]] virtual Result<EpochGen> query_bucket_gen(BucketId bucket_id) const = 0;
     [[nodiscard]] virtual Result<BucketId> query_gc_watermark() const = 0;
     [[nodiscard]] virtual Result<SinkSlotState> query_slot_state(SlotId slot_id) const = 0;
+};
+
+// Thread-safe in-memory linearizable sink reference implementation enforcing:
+//   - Valid node-disjoint ballot IDs (rejecting kInvalidNodeId = 0 and > 0xFFFF)
+//   - Per-bucket fencing generations (reclaimed <= sink_gc_watermark)
+//   - Per-slot atomic ownership claims with single-slot InFlightConflict isolation
+//   - In-flight execution protection against concurrent revocation (m not in sink_active)
+//   - Causal predecessor barrier (settled_seq >= seq - 1) and mutually exclusive terminal outcomes
+class InMemoryLinearizableSink final : public SinkInterface {
+public:
+    using InFlightHook = std::function<void(const TaskRecord&, const SinkFenceToken&)>;
+
+    InMemoryLinearizableSink() = default;
+    ~InMemoryLinearizableSink() override = default;
+
+    InMemoryLinearizableSink(const InMemoryLinearizableSink&) = delete;
+    InMemoryLinearizableSink& operator=(const InMemoryLinearizableSink&) = delete;
+
+    // Optional hook invoked while a task is registered in sink_active and on its slot,
+    // with the internal mutex released, allowing concurrency and in-flight race tests.
+    void set_in_flight_hook(InFlightHook hook);
+
+    // Split in-flight execution helpers for deterministic single-threaded race verification.
+    [[nodiscard]] SinkArbitrationResult begin_execute(const TaskRecord& task,
+                                                      const SinkFenceToken& fence,
+                                                      UtcMs now_utc_ms);
+    [[nodiscard]] SinkArbitrationResult complete_execute(const TaskRecord& task,
+                                                         const SinkFenceToken& fence);
+
+    [[nodiscard]] SinkSlotClaimResult try_claim_slot(SlotId slot_id,
+                                                     SlotGen new_slot_gen,
+                                                     NodeId new_owner) override;
+    [[nodiscard]] SinkArbitrationResult try_execute(const TaskRecord& task,
+                                                    const SinkFenceToken& fence,
+                                                    UtcMs now_utc_ms) override;
+    [[nodiscard]] SinkArbitrationResult try_revoke(const RevokeTombstoneRecord& revoke,
+                                                   const SinkFenceToken& fence,
+                                                   UtcMs now_utc_ms) override;
+    [[nodiscard]] Status advance_gc_watermark(BucketId new_watermark,
+                                              EpochGen owner_gen) override;
+    [[nodiscard]] Result<EpochGen> query_bucket_gen(BucketId bucket_id) const override;
+    [[nodiscard]] Result<BucketId> query_gc_watermark() const override;
+    [[nodiscard]] Result<SinkSlotState> query_slot_state(SlotId slot_id) const override;
+
+    [[nodiscard]] TerminalOutcome query_outcome(EntityId entity_id, SeqNo seq) const;
+    [[nodiscard]] SeqNo query_settled_seq(EntityId entity_id) const;
+
+private:
+    mutable std::mutex mutex_{};
+    BucketId sink_gc_watermark_{0U};
+    std::unordered_map<BucketId, EpochGen> sink_bucket_gen_{};
+    std::unordered_map<SlotId, SinkSlotState> slots_{};
+    std::unordered_map<EntitySeqKey, TerminalOutcome, EntitySeqKeyHash> outcomes_{};
+    std::unordered_set<EntitySeqKey, EntitySeqKeyHash> sink_active_{};
+    std::unordered_map<EntityId, SeqNo> settled_seq_{};
+    InFlightHook in_flight_hook_{};
 };
 
 }  // namespace field_engine
