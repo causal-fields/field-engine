@@ -1,6 +1,6 @@
 # field-engine 架构设计规约（MVP v0.1）
 
-> 当前状态：**工程骨架与接口规约阶段（v0.1.0-scaffold）**。本文档记录核心数据结构、协议机制、边界前提与验证计划；核心实现、单元测试与多进程故障基准尚未编写与执行，不含任何预填实测指标。
+> 当前状态：**工程骨架与接口规约阶段（v0.1.0-scaffold，Contract Hard-Fix Round 1）**。本文档记录核心数据结构、协议机制、边界前提与验证计划；核心 `.cpp` 实现、单元测试与多进程故障基准尚未编写与执行，不含任何预填实测指标。
 
 ## 1. 系统定位与核心设计原则
 
@@ -10,7 +10,8 @@
 
 1. **跨平台零外部依赖**：全部核心代码仅依赖 C++20 标准库与标准 POSIX 套接字/文件 API，原生同时支持 macOS（Apple clang 21、`arm64`、`F_FULLFSYNC`）与 Linux（GCC 11.4+、`x86_64`、`fdatasync`）。`CRC32C` 与 `HMAC-SHA256` 使用极简自包含 C++20 实现，不引入 OpenSSL、Boost 或任何第三方库；同时提供 `CMakeLists.txt` 与零依赖 `Makefile`（支持 `make CXX=g++` / `clang++`）。
 2. **单一不可变状态原语**：内存快照、磁盘追加段文件与对端网络同步共享同一套 `FieldSlab` 二进制帧，状态吸收统一通过单调并半格算子 $\sqcup$ 完成。
-3. **显式边界与诚实分层**：明确区分场内并半格收敛（最终一致、乱序幂等）与下游线性一致汇点仲裁（互斥终态），不隐藏前置假设。
+3. **严格全序节点互斥选票（Node-Disjoint Ballots）**：`EpochGen` 与 `SlotGen` 统一编码为 `(round << 16) | owner_node_id`（`owner_node_id <= 0xFFFF`），任意两个不同节点在同一轮次绝不会产生相等代际，彻底消除同代平局歧义。
+4. **显式边界与诚实分层**：明确区分场内并半格收敛（最终一致、乱序幂等、交换结合）与下游线性一致汇点仲裁（按桶围栏、按槽认领、在途保护与互斥终态），不隐藏前置假设。
 
 ---
 
@@ -18,12 +19,12 @@
 
 ### 2.1 二进制帧布局
 
-每一份 `FieldSlab` 均为不可变、小端序、带双层 `CRC32C` 校验的自包含二进制记录块：
+每一份 `FieldSlab` 均为不可变、带双层 `CRC32C` 校验的自包含二进制记录块；魔数采用与字节序无关的字面字节序列 `{'F','S','L','B'}`，所有多字节整型按规范小端序序列化：
 
 ```text
 +-------------------------------------------------------------------+
-| FieldSlabHeader (固定 64 字节，自然对齐、零隐式填充)                 |
-|  [0..3]   uint32_t magic          = 0x46534C42 ("FSLB")           |
+| FieldSlabHeader (固定 64 字节，standard-layout、零隐式填充)          |
+|  [0..3]   uint8_t  magic[4]       = {'F','S','L','B'} (零端序翻转) |
 |  [4..5]   uint16_t version        = 1                             |
 |  [6..7]   uint16_t flags          = 位标志（预留为 0）              |
 |  [8..11]  uint32_t origin_node_id = 产生该切片的节点 ID             |
@@ -34,7 +35,7 @@
 |  [32..39] uint64_t max_due_bucket = 切片涵盖的最晚到期桶 ID         |
 |  [40..43] uint32_t record_count   = 记录条数                       |
 |  [44..47] uint32_t payload_bytes  = 紧凑 TLV 记录区总字节数         |
-|  [48..51] uint32_t header_crc32c  = [0..47] 与 [56..63] 的 CRC32C  |
+|  [48..51] uint32_t header_crc32c  = 64B 头部将 [48..51] 填 0 后校验 |
 |  [52..55] uint32_t payload_crc32c = 紧凑记录区的 CRC32C             |
 |  [56..63] int64_t  created_utc_ms = UTC 毫秒创建时间戳              |
 +-------------------------------------------------------------------+
@@ -47,113 +48,146 @@
 
 | `SlabRecordType` | 语义 | 核心字段 | 单调并算子 $\sqcup$ 合并规则 |
 | --- | --- | --- | --- |
-| `Task (1)` | 因果/延迟/周期任务意图 | `entity_id`, `seq`, `task_id`, `coalescing_key`, `due_bucket`, `channel`, `not_before_utc_ms`, `hard_deadline_utc_ms`, `coalesce_version`, `payload` | 按 `(entity_id, seq)` 幂等吸收；活跃窗口内同 `(entity_id, coalescing_key)` 取更高 `coalesce_version` |
-| `RevokeTombstone (2)` | 单调撤销墓碑 | `entity_id`, `target_task_id`, `target_seq`, `revoked_at_utc_ms`, `reason_code` | 撤销一旦出现即永久主导同目标未决意图 |
-| `EntityCursor (3)` | 实体已结算游标与关闭态 | `entity_id`, `settled_seq`, `closed`, `closed_at_utc_ms`, `retire_after_utc_ms` | `settled_seq` 取 $\max$，`closed` 取逻辑或，`retire_after_utc_ms` 取 $\max$ |
-| `OwnershipLease (4)` | 分片所有权租约与接管向量 | `bucket_id`, `owner_node_id`, `epoch_gen`, `known_seq_vector` | 按高 `epoch_gen` 胜出，同代合并 `known_seq` 逐实体取 $\max$ |
-| `PermitFlux (5)` | 守恒配额单调通量账本 | `from_node_id`, `to_node_id`, `slot_id`, `slot_gen`, `sent_total`, `local_permit_turn` | 逐槽位按 `(slot_gen, sent_total)` 词典序取 $\max$ |
+| `Task (1)` | 因果/延迟/周期任务意图 | `entity_id`, `seq`, `task_id`, `coalescing_key`, `due_bucket`, `channel`, `coalesce_version`, `payload` | 主索引 `(entity_id, seq)`（`task_id` 为二级索引），同 `(entity_id, seq)` 按 `(coalesce_version, task_id)` 词典序取 $\max$；同 `(entity_id, coalescing_key)` 维护单调水位 `(max_cv, max_seq, max_task_id)`，被覆盖旧序号确定性转为 `RevokeTombstone(SupersededByCoalesce)` |
+| `RevokeTombstone (2)` | 单调撤销墓碑 | `entity_id`, `target_seq`, `target_task_id`, `target_due_bucket`, `revoked_at_utc_ms`, `reason` | 按 `(entity_id, target_seq)` 永久主导同目标未决意图；同键合并时 `revoked_at_utc_ms` 取 $\max$ 并保持确定性交换结合 |
+| `EntityCursor (3)` | 实体已结算游标与关闭态 | `entity_id`, `settled_seq`, `closed`, `closed_at_utc_ms`, `retire_after_utc_ms` | `settled_seq` 取 $\max$，`closed` 取逻辑或，`retire_after_utc_ms` 取 $\max$；`record_settlement` 与 `close_entity` 返回更新后的 `EntityCursorRecord` 供持久化与复制 |
+| `OwnershipLease (4)` | 分片所有权租约与接管向量 | `bucket_id`, `owner_node_id`, `epoch_gen`, `known_seq_vector` | 所有权按严格全序选票 `max(epoch_gen)` 胜出；`known_seq_vector` **跨全部代际无条件**逐实体取 $\max$（高代际租约绝不丢弃旧租约中更高的 `known_seq`） |
+| `PermitFlux (5)` | 守恒配额单调通量账本 | `from_node_id`, `to_node_id`, `slot_id`, `slot_gen`, `slot_handoff_seq`, `local_permit_turn` | 逐槽位按 `(slot_gen, slot_handoff_seq)` 严格全序词典序取 $\max$ |
 
 ### 2.3 双存储后端切换（零算法变更）
 
-上层 `StateField`、`PermitField` 与 `SyncCoordinator` 仅面向抽象接口 `StorageBackend` 编程，支持两种后端无缝切换：
+上层 `StateField`、`PermitField` 与 `SyncCoordinator` 仅面向抽象接口 `StorageBackend` 编程（含 `append_slab`、`flush_and_sync`、`list_sealed_segments`、`scan_segment`、`recover`、`reabsorb_and_unlink` 与 `requires_cold_start_observer_guard`），支持两种后端无缝切换：
 
 1. **`InMemoryBackend`（纯内存模式）**
-   - 直接在内存中保留近期 `FieldSlab`，可配合对端复制实现多节点内存冗余。
-   - **冷启动观察者保护（Cold-Start Observer Guard）**：节点冷重启且本地无持久状态时，强制进入 `ColdStartObserver` 状态，禁止直接写入、认领所有权或发放配额；必须先从存活对端同步当前 `epoch_gen`、已确认 GC 水位、`EntityCursor` 与 `PermitFlux` 账本，完成 bootstrap 后才允许切换为 `ActiveParticipant`，防止零态重启引发代际/水位“失忆回滚”。
+   - 直接在内存中按段组织近期 `FieldSlab`，可配合对端复制实现多节点内存冗余。
+   - **不可绕过的冷启动观察者保护（Cold-Start Observer Guard）**：无任何配置开关可跳过冷启动保护，`InMemoryBackend::requires_cold_start_observer_guard()` 恒返回 `true`。冷重启节点强制进入 `ColdStartObserver` 状态，必须通过 `complete_observer_bootstrap()` 吸收经集群与汇点校验的完整 `known_seq`、活跃/关闭游标（`active_cursors`）、桶租约表（`bucket_leases`）与配额通量账本（`permit_flux_ledger`）后方可切换为 `ActiveParticipant`；全新空集群冷建表须显式调用 `bootstrap_initial_cluster()` 与冷重启重连路径严格隔离。
 
 2. **`SlabFileBackend`（双地平线追加段模式）**
-   - 仅划分 **2 条粗粒度地平线通道**：`Near`（近期活跃桶）与 `Far`（远期延迟桶），每条通道仅由顺序追加的段文件（Append-Only Segment Files）组成。
+   - 仅划分 **2 条粗粒度地平线通道**：`Near`（近期活跃桶）与 `Far`（远期延迟桶），每条通道仅由顺序追加的段文件（Append-Only Segment Files）组成，内部维护 `active_segment_bytes_`、已封口段列表 `sealed_segments_` 与本地持久态标记 `has_durable_state_`。
    - **组提交落盘**：跨平台抽象单次批刷盘——macOS 使用 `fcntl(fd, F_FULLFSYNC)`，Linux 使用 `fdatasync(fd)`；并显式提供 `flush_and_sync()` 作为网络发包前的持久屏障。
-   - **任意序崩溃恢复**：重启时扫描段文件中通过 `header_crc32c` 与 `payload_crc32c` 校验的全部完整 `FieldSlab`（自动忽略崩溃截断的尾部半帧），以任意顺序执行 $\sqcup$ 折叠即可精确重建状态，无需 redo/undo 重放日志。
-   - **幂等重吸收与整文件回收**：当旧段中绝大部分桶已结算并低于已确认汇点 GC 水位时，仅将段内极少数仍存活的残余记录打包为新 `FieldSlab` 写入当前活跃段并 `fsync` 确认，随后直接整文件 `unlink`。严禁退化为 WAL + 冷桶归档 + 独立墓碑文件 + 全量后台压实树。
+   - **尾部半帧 vs 段中损坏的严格区分**：
+     - **尾部半帧（Torn-Tail Frame）**：仅允许出现在活跃段文件末尾且后续无任何有效字节的不完整帧头/帧体；恢复时先将文件截断至最后一个合法切片边界（或封口并轮转至新段）再允许继续追加，并计入 `torn_tail_bytes_truncated`。
+     - **段中损坏（Mid-Segment Corruption）**：任意已封口段或段中间位置出现魔数错误、长度越界或 `header_crc32c`/`payload_crc32c` 校验失败时，必须立即返回硬错误 `StatusCode::Corruption`，**严禁静默跳过**。
+   - **任意序崩溃恢复**：扫描全部校验通过的完整 `FieldSlab`，以任意顺序执行 $\sqcup$ 折叠即可精确重建状态，无需 redo/undo 重放日志。
+   - **崩溃安全重吸收与整文件回收**：上层通过 `list_sealed_segments()` 与 `scan_segment(segment_id)` 检查旧段并组装可选残余 `FieldSlab`，调用 `reabsorb_and_unlink(segment_id, std::optional<FieldSlab>)` 严格按以下顺序执行：
+     1. 若存在残余切片，将其编码写入新段/活跃段；
+     2. 对新段/活跃段文件描述符执行 `F_FULLFSYNC`（macOS）/ `fdatasync`（Linux）；
+     3. 对父目录描述符执行 `fsync(parent_dir_fd)` 确保新段目录项落盘；
+     4. 执行 `unlink(old_segment)` 删除旧段文件；
+     5. 再次执行 `fsync(parent_dir_fd)` 确保删除操作落盘。
 
 ---
 
 ## 3. 状态场与调度语义（State Field & Scheduling Semantics）
 
-### 3.1 三类时间通道与硬时间/日期边界
+### 3.1 三类原生时间通道（纯 UTC 单调语义）
 
-1. **即时因果流（`delay = 0`）**：直接进入当前活跃 `Near` 桶，沿 `(entity_id, seq)` 因果链推进。
-2. **有界时钟偏斜延迟桶（`delay > 0`）**：显式依赖集群有界时钟偏斜假设 $|\Delta t| < \Delta_{\text{seal}}$。每个延迟桶仅在本地 UTC 时钟越过封口边界 `bucket_end_utc_ms + clock_skew_seal_ms` 后才开放触发，避免节点间时钟差导致提前漏收同桶撤销墓碑或误判过期。
-3. **确定性 UTC 单调周期槽（`PeriodicUtc`）**：
-   - 仅支持无夏令时歧义的纯 UTC 整数毫秒步长，槽位幂等标识按固定格式 `sched:<job_id>:<utc_slot_ts>` 映射为确定性 `task_id`；
-   - 严禁依赖本地时区规则或含夏令时跳变的本地墙钟。
-4. **硬时间与日期限制（Hard Time & Date Bounds）**：
-   - 集群级强制限制合法 UTC 时间戳区间 `[min_valid_utc_ms, max_valid_utc_ms]` 与最大未来调度地平线 `max_horizon_ms`；超出边界的写入在入口直接返回 `OutOfTimeBounds` / `HorizonExceeded`，防止异常或恶意远期时间戳污染 `Far` 通道与 GC 水位。
-   - 每条任务携带 `TimeWindowBound{not_before_utc_ms, hard_deadline_utc_ms}`；当当前 UTC 时间达到或超过 `hard_deadline_utc_ms` 时，任务在调度侧与汇点侧均确定性判为过期（`Expired`）并转入撤销结算路径，绝不延迟放行陈旧任务。
-   - 每个周期调度定义携带硬日期生效窗口 `DateRangeBound{valid_from_utc_ms, valid_until_utc_ms}`，窗口外槽位拒绝生成。
+1. **即时因果流（`ChannelKind::Immediate`）**：直接进入当前活跃 `Near` 桶（`due_bucket`），沿 `(entity_id, seq)` 因果链推进（`seq >= 1`，初始 `settled_seq = 0`）。
+2. **有界时钟偏斜延迟桶（`ChannelKind::Delayed`）**：显式依赖集群有界时钟偏斜假设 $|\Delta t| < \Delta_{\text{seal}}$。每个延迟桶仅在本地 UTC 时钟越过封口边界 `bucket_end_utc_ms + clock_skew_seal_ms` 后才开放触发，避免节点间时钟差导致提前漏收同桶撤销墓碑。
+3. **确定性 UTC 单调周期槽（`ChannelKind::PeriodicUtc`）**：
+   - 仅支持无夏令时歧义的纯 UTC 整数毫秒步长，槽位幂等标识按固定格式 `sched:<job_id>:<utc_slot_ts>` 映射为确定性 `task_id` 与对应 `due_bucket`；
+   - 严禁依赖本地时区规则或含夏令时跳变的本地墙钟；协议层不引入任意年份区间或固定天数硬编码预设。
 
-### 3.2 活跃窗口热键合并
+### 3.2 结合律热键合并与防因果死锁
 
-在任务尚未进入终态仲裁前的活跃桶窗口内，若同一 `(entity_id, coalescing_key)` 连续收到多条更新，状态场依据单调递增的 `coalesce_version` 进行热键合并，仅保留最新有效载荷进入下游执行路径，降低高频突发写对下游汇点的放大效应。
+- `StateField` 与 `SinkInterface` 均以 `(EntityId, SeqNo)` 作为主索引（`TaskId` 仅作为二级索引），同一 `(entity_id, seq)` 下的并发写按 `(coalesce_version, task_id)` 词典序取 $\max$ 确定性打破平局。
+- 对于启用了热键合并（`coalescing_key != 0`）的实体，状态场维护单调递增的逐组水位 `CoalesceWatermark{max_coalesce_version, max_seq, max_task_id}`：
+  - 无论乱序到达顺序如何，只要存在更高 `(coalesce_version, task_id)` 覆盖了同组内其他序号 `(entity_id, old_seq)`，被覆盖的旧任务都会确定性转化为一条 `RevokeTombstoneRecord{reason = RevokeReason::SupersededByCoalesce, target_due_bucket = old_task.due_bucket}`；
+  - 该墓碑随双路径因果前驱屏障按 `seq - 1 -> seq` 顺序经由 `SinkInterface::try_revoke` 结算并推高 `settled_seq`，从而**彻底消除旧序号被直接删除导致的因果游标死锁**，并严格保持并算子 $\sqcup$ 的交换律、结合律与幂等律。
 
 ### 3.3 诚实分层：并半格传播 vs 线性一致汇点仲裁
 
 - **场层职责（并半格）**：任务意图、撤销墓碑、实体游标、所有权租约与配额通量在多节点间以乱序、重试、幂等方式通过 $\sqcup$ 单调汇聚。
-- **汇点层职责（线性一致互斥仲裁）**：`Executed` 与 `Revoked` 之间的二选一互斥终态**无法由纯无协调并半格单独完成**，必须依赖下游 `SinkInterface` 对单个 `(entity_id, seq)` / `task_id` 执行条件原子状态转移，并强制验证双围栏与槽位代际：
-  - `fence.owner_gen >= sink_gen`
-  - `fence.bucket_id > sink_gc_watermark`
-  - `fence.permit_slot_gen >= sink_slot_gen[fence.permit_slot_id]`
+- **汇点层职责（线性一致互斥仲裁）**：`Executed` 与 `Revoked` 之间的二选一互斥终态**无法由纯无协调并半格单独完成**，必须依赖下游 `SinkInterface` 以 `(EntityId, SeqNo)` 为主键执行条件原子状态转移：
+  - **按桶所有权围栏（Per-Bucket Fencing）**：汇点按桶维护 `sink_bucket_gen[bucket_id]`（在 `bucket_id <= sink_gc_watermark` 后回收）并返回逐桶 `observed_bucket_gen`，要求 `ballot_owner(owner_gen) == owner_node_id && owner_gen >= sink_bucket_gen[bucket_id]` 与 `bucket_id > sink_gc_watermark`；单桶故障接管或再均衡绝不拒绝对端上无关活跃桶的正常执行。
+  - **按槽原子认领与执行校验（Per-Slot Claim & Execution Guard）**：汇点原子跟踪每槽位 `(owner_node_id, slot_gen, in_flight_task)`；新所有者/接管方必须先调用 `try_claim_slot(slot_id, new_slot_gen, new_owner)`，仅在该单一槽位存在在途执行/租约时返回 `InFlightConflict` 等待该槽位结束（绝不全局停顿排空）。`try_execute` 强制校验调用者 `owner_node_id` 同时匹配槽位已认领 `owner_node_id` 与 `ballot_owner(permit_slot_gen)`，且 `permit_slot_gen == slot.slot_gen`。
+  - **撤销路径在途执行保护（In-Flight Protection on Revocation）**：`try_revoke` 必须原子校验：
+    1. 前驱已结算（`sink_settled_seq[entity_id] >= target_seq - 1`）；
+    2. 目标 `(entity_id, target_seq)` **不在当前在途执行集合中**（$m \notin \text{sink\_active}$）；
+    3. 目标仍处于 `Pending` 态；
+    4. `fence.bucket_id == revoke.target_due_bucket > sink_gc_watermark` 且 `owner_gen >= sink_bucket_gen[bucket_id]`。
+  - **游标持久化闭环**：本地 `EntityCursor` 仅能依据 `SinkInterface::try_execute` / `try_revoke` 确认后的结果推进；`StateField::record_settlement` 与 `close_entity` 返回更新后的 `EntityCursorRecord`，由调用方封装进 `FieldSlab` 持久化并复制，避免跨桶或崩溃恢复后游标回退导致死锁。
 
 ### 3.4 双路径因果前驱屏障
 
-同一 `entity_id` 下的序号 `seq` 必须严格满足因果前驱屏障：
+同一 `entity_id` 下的序号 `seq`（1-based）必须严格满足因果前驱屏障：
 
 - **执行路径**：仅当 `settled_seq(entity_id) == seq - 1` 时，才允许 `seq` 触发下游执行。
-- **撤销结算路径**：即便 `seq` 已收到 `RevokeTombstone` 或已过 `hard_deadline_utc_ms`，在其前驱 `seq - 1` 完成结算之前，**同样禁止**提前将实体游标跨过未决前驱推高至 `seq`，防止乱序撤销静默跳过仍在途的前驱任务。
+- **撤销结算路径**：即便 `seq` 已收到 `RevokeTombstone`（主动取消或 `SupersededByCoalesce`），在其前驱 `seq - 1` 完成结算之前，**同样禁止**提前将实体游标跨过未决前驱推高至 `seq`，防止乱序撤销静默跳过仍在途的前驱任务。
 
 ### 3.5 有界活跃实体游标生命周期
 
-实体游标表占用内存严格按活跃实体数量增长，空间复杂度为 **$O(|E_{\text{active}}|)$**（不宣称无条件 $O(1)$）。当上层显式关闭某实体（写入 `EntityCursor::closed = true`）并经过保护期 `retire_after_utc_ms`、且确认该实体在活跃桶中已无未决记录后，方可安全退休该游标条目，从而将常驻内存控制在有界活跃集内。
+实体游标表占用内存严格按活跃实体数量增长，空间复杂度为 **$O(|E_{\text{active}}|)$**（不宣称无条件 $O(1)$）。当上层显式关闭某实体（写入 `EntityCursor::closed = true` 并持久化复制）并经过保护期 `retire_after_utc_ms`、且确认该实体在活跃桶中已无未决记录后，方可安全退休该游标条目，从而将常驻内存控制在有界活跃集内。
 
 ---
 
 ## 4. 去中心化多节点同步与所有权交接（Decentralized Sync & Ownership Handoff）
 
-### 4.1 UDP 帧封装与认证防重放
+### 4.1 端序安全 UDP 帧、分片重组与 `sender_boot_id` 防重放
 
-- 节点间采用无中心、轻量级 UDP 报文交互，每帧头部包含固定魔数 `FEU1`、协议版本、消息类型、发送节点 ID、单调包序号 `packet_seq`、载荷长度，以及覆盖完整包头与载荷的 32 字节自包含 `HMAC-SHA256` 认证码。
-- 接收端维护每对端 64 位滑动防重放窗口（`ReplayWindowState`），丢弃验签失败、重复或过旧的数据报。
-- 大尺寸 `FieldSlab` 按安全 MTU 分片传输，接收端校验完整 `FieldSlab` 双 `CRC32C` 后一次性执行 $\sqcup$ 吸收。
+- 每帧携带固定 88 字节头部 `UdpFrameHeader`（`standard-layout`，带 `sizeof` 与关键字段 `offsetof` 静态断言）：
 
-### 4.2 `fsync`-before-send 持久化顺序红线
+```text
++-------------------------------------------------------------------+
+| UdpFrameHeader (固定 88 字节，零隐式填充)                            |
+|  [0..3]   uint8_t  magic[4]          = {'F','E','U','1'}          |
+|  [4..5]   uint16_t version           = 1                          |
+|  [6]      uint8_t  kind              = UdpMessageKind             |
+|  [7]      uint8_t  flags             = 位标志                      |
+|  [8..11]  uint32_t sender_node_id    = 发送节点 ID                 |
+|  [12..15] uint32_t payload_bytes     = 本分片载荷字节数             |
+|  [16..23] uint64_t sender_boot_id    = 发送端单调重启代次 ID        |
+|  [24..31] uint64_t packet_seq        = 单次启动内单调包序号         |
+|  [32..39] uint64_t sender_epoch_gen  = 发送端当前代际选票           |
+|  [40..47] uint64_t slab_id           = 切片传输唯一标识             |
+|  [48..49] uint16_t frag_idx          = 分片下标 (0-based)          |
+|  [50..51] uint16_t frag_count        = 分片总数 (>= 1)             |
+|  [52..55] uint32_t total_payload_len = 完整 FieldSlab 总字节数     |
+|  [56..87] uint8_t  hmac_sha256[32]   = 自包含 HMAC-SHA256          |
++-------------------------------------------------------------------+
+```
 
-在启用 `SlabFileBackend` 时，凡涉及以下三类关键状态外发，必须严格遵守 **`append_slab` -> `flush_and_sync()` -> `sendto()`** 顺序：
+- **HMAC 精确覆盖规则**：计算与校验 `hmac_sha256` 时，将规范序列化后的 88 字节头部中 `[56..87]`（`hmac_sha256` 字段本身）全部填零（`0x00 * 32`），紧接本分片 `payload_bytes` 字节载荷共同作为 MAC 输入，使用恒定时间比较校验。
+- **`sender_boot_id` 防重放窗口**：仅在 HMAC-SHA256 验签通过之后更新 `ReplayWindowState`：
+  - 若 `sender_boot_id > peer_boot_id`：更新 `peer_boot_id` 并重置 64 位滑动窗口，支持对端安全重启而不触发永久拒包；
+  - 若 `sender_boot_id < peer_boot_id`：直接拒绝为 `ReplayDetected`；
+  - 若相等：执行标准 64 包滑动位图防重放。
+- **MTU 分片与有界重组表**：`prepare_durable_outbound` 执行单次 `append_slab` + `flush_and_sync()` 后，按安全 MTU（默认单分片载荷 $\le 1112$ 字节，总数据报 $\le 1200$ 字节）切分为认证数据报列表 `Result<std::vector<std::vector<uint8_t>>>`。接收端 `FragmentReassemblyTable` 具备严格条目数/总字节数/超时上限，仅缓存已通过逐帧 HMAC 与防重放校验的分片；收齐后先通过 `decode_slab()` 校验完整 `FieldSlab` 双 `CRC32C`，校验通过后方交给状态场吸收。
 
-1. 分片所有权主动移交（`OwnershipHandoff`）；
-2. 并发配额跨节点转出（`PermitFluxTransfer`）；
-3. 故障围栏接管广播（`FenceNotice`）。
+### 4.2 不可绕过的多态 `fsync`-before-send 持久化红线
 
-该顺序确保本地节点不会在发包告知对端接管后因进程崩溃丢失自身转出记录，从而避免重起后旧所有者与新所有者同时认为持有同一分片或同一配额槽位。
+`SyncProtocolConfig` 不提供任何跳过落盘的开关。凡经由 `prepare_durable_outbound` 外发关键状态（所有权移交、配额转出、故障围栏接管或持久切片同步），均无条件按多态契约执行 **`storage.append_slab(slab)` -> `storage.flush_and_sync()` -> 分片签名外发**。在 `SlabFileBackend` 下强制完成 `F_FULLFSYNC`/`fdatasync` 后才返回待发数据报；在 `InMemoryBackend` 下多态执行空操作并由冷启动观察者保护兜底。
 
 ### 4.3 质量为 1（Mass-1）所有权与 `+2` 迟滞再均衡
 
-- 每个活跃时间桶在单一代际 `epoch_gen` 下仅有唯一逻辑所有者承载执行质量（Mass-1）。
+- 每个活跃时间桶在最高 `epoch_gen` 选票下仅有唯一逻辑所有者承载执行质量（Mass-1），状态场与同步协调器均维护 `bucket_leases_` 表并提供 `lease_for(BucketId)` 查询。
 - 负载再均衡仅在 `source_load >= target_load + 2`（`kRebalanceHysteresisDelta = 2`）时才触发主动移交，避免两节点负载仅差 1 时来回震荡。
 
-### 4.4 Suspect-Probe-Fence 故障接管与安全恢复剪枝
+### 4.4 Suspect-Probe-Fence 接管与连续全局 GC 水位门禁
 
-- **故障检测与接管**：心跳超时进入 `Suspect` 后发起直连/间接复核探测（`ProbePing`/`ProbeAck`）；确认失联后由接管节点递增 `epoch_gen`，并在 `OwnershipLeaseRecord` 中**完整携带各活跃实体的 `known_seq` 向量**广播接管，确保新所有者知晓所有历史已见前驱序号，避免跨桶 GC 死锁。
-- **安全恢复剪枝（Safe Recovery Pruning）**：节点重连或吸收远端切片时，**严禁**直接使用无关对端的本地 GC 水位去裁剪本地尚未在汇点确认结算的记录；本地桶回收仅以线性一致汇点确认的 `sink_gc_watermark` 为准。
+- **故障检测与接管**：心跳超时进入 `Suspect` 后发起直连/间接复核探测（`ProbePing`/`ProbeAck`）；确认失联后由接管节点对受影响桶逐桶生成严格递增的节点互斥选票 `next_ballot_above(cur.epoch_gen, local_node_id)`，并在 `OwnershipLeaseRecord` 中**完整携带各活跃实体的 `known_seq` 向量**广播接管。合并任意序租约时，`known_seq` 跨全部代际无条件逐实体取 $\max$。
+- **连续全局 GC 门禁（Contiguous Global GC Gate）**：
+  - `StateField::min_unsettled_bucket()` 返回本地全部未结算任务与未结算撤销中的最小 `due_bucket`（无未结算记录时为 `std::nullopt`）。
+  - `SyncCoordinator::compute_contiguous_gc_watermark()` 聚合本地与全部未围栏（un-fenced）对端上报的最小未结算桶下界；仅在全部未围栏对端均已上报且目标桶已过封口边际时，才允许**连续推进**全局已结算 GC 水位，严禁跳过任何未结算桶。
+- **安全恢复剪枝（Safe Recovery Pruning）**：节点重连或吸收远端切片时，**严禁**直接使用无关对端的本地水位裁剪本地未结算记录；本地桶回收仅以线性一致汇点确认的 `sink_gc_watermark` 为准。
 
 ---
 
 ## 5. 共享守恒配额场（Shared Conserved Permit Field）
 
-### 5.1 跨通道统一守恒池
+### 5.1 跨通道统一守恒池与确定性初始划分
 
-即时流、延迟桶与 UTC 周期槽三类执行器共享总量恒定为 `CMax` 的下游并发配额池，从协议层保证任意时刻整个集群发往线性一致汇点的在途有效执行数严格满足 $\le C_{\max}$。
+即时流、延迟桶与 UTC 周期槽三类执行器共享总量恒定为 `CMax` 的下游并发配额池。`PermitFieldConfig::initial_member_nodes` 对初始成员列表排序去重后，按 `slot_id % members.size()` 将 `[0, CMax)` 确定性分配给唯一初始所有者，从启动即严格守恒为 `CMax`（彻底杜绝 $N \times C_{\max}$ 膨胀）。
 
-### 5.2 单调通量账本与局部轮次戳
+### 5.2 逐槽单调交接序号与局部轮次戳
 
-- 节点间配额转移不依赖易丢包/重复的增量消息，而是通过 `PermitFluxRecord` 同步单调递增的累计出账 `sent[i][j]` 与本地已确认入账 `recv[j][i]`，重复或乱序包经 $\sqcup$ 合并后自然幂等。
+- 节点间配额转移与接管通过 `PermitFluxRecord` 同步严格全序选票 `slot_gen = (round << 16) | to_node_id` 与逐槽全局单调递增的 `slot_handoff_seq`（由当前槽位持有者在 `fsync`-before-send 前严格自增），按 `(slot_gen, slot_handoff_seq)` 词典序取 $\max$ 合并，彻底消除多对端累计计数歧义并保持乱序幂等。
 - 各节点上报配额需求时附带单调递增的局部轮次戳 `LocalPermitTurn`，接收端仅响应更新轮次的需求信号，防止并发需求上下波动引发配额乒乓活锁。
 
-### 5.3 按槽位代际围栏（Per-Slot Generation Fencing）
+### 5.3 按槽位代际围栏与确定性单接管方
 
-- `CMax` 被划分为编号 `permit_slot_id ∈ [0, CMax)` 的独立配额槽位，每个槽位携带独立单调递增代际 `slot_gen`。
-- 当节点 $f$ 被 `Suspect-Probe-Fence` 判定失效时，接管逻辑**仅递增并回收属于节点 $f$ 的那些 `permit_slot_id` 对应的 `slot_gen`**，生成新的 `PermitFluxRecord` 经 `fsync`-before-send 持久化并广播；
-- 下游汇点依据 `(permit_slot_id, permit_slot_gen)` 拒绝来自失效节点 $f$ 的一切迟到在途请求，而其他存活节点持有的槽位代际不受任何影响，**彻底消除全局停顿排空锁**。
+- 当节点 $f$ 被 `Suspect-Probe-Fence` 判定失效时，`PermitField::select_takeover_owner(slot_id, alive_nodes)` 从存活环中为节点 $f$ 名下的每个槽位确定性选出唯一接管方，仅递增被回收槽位的 `slot_gen` 与 `slot_handoff_seq`。
+- 接管方（以及主动移交接收方）必须先调用 `SinkInterface::try_claim_slot(slot_id, new_slot_gen, new_owner)` 在汇点原子完成槽位认领（仅在该单槽在途时等待该单槽结束，**绝不触发全局停顿排空锁**；即便并发触发多次接管，汇点原子选票校验也能彻底防止双发配额），认领确认并通过 `fsync`-before-send 落盘广播后方可通过 `confirm_slot_claim()` 开放本地执行获取。
 
 ---
 
@@ -163,19 +197,19 @@
 
 | 子系统 | 头文件接口 | 核心职责 |
 | --- | --- | --- |
-| 切片与双后端存储 | `types.hpp`, `crypto_crc.hpp`, `field_slab.hpp`, `storage_backend.hpp` | 统一 `FieldSlab` 编解码、自包含 `CRC32C`/`HMAC-SHA256`、`InMemoryBackend`（含冷启动观察者保护）与 `SlabFileBackend`（`Near`/`Far` 双段 + `F_FULLFSYNC`/`fdatasync` + 任意序 $\sqcup$ 恢复 + 残余重吸收 `unlink`） |
-| 因果与时间状态场 | `state_field.hpp` | 即时/延迟/UTC 周期调度、硬时间窗与日期边界、活跃窗口热键合并、双路径因果前驱屏障、有界活跃实体游标 |
-| 去中心化同步与所有权 | `sync_protocol.hpp` | UDP 帧封装、HMAC 鉴权与防重放、`fsync`-before-send、Mass-1 所有权与 `+2` 迟滞再均衡、Suspect-Probe-Fence（携带 `known_seq`） |
-| 守恒配额与汇点接口 | `permit_field.hpp`, `sink_interface.hpp` | `CMax` 单调通量账本、`LocalPermitTurn`、按槽位代际围栏回收、线性一致下游仲裁接口 |
+| 切片与双后端存储 | `types.hpp`, `crypto_crc.hpp`, `field_slab.hpp`, `storage_backend.hpp` | 节点互斥选票编码、端序安全 `FieldSlab` 编解码、自包含 `CRC32C`/`HMAC-SHA256`、不可绕过观察者保护的 `InMemoryBackend` 与 `SlabFileBackend`（`Near`/`Far` 双段 + `F_FULLFSYNC`/`fdatasync` + 目录 `fsync` + 尾部半帧截断/段中损坏硬报错 + 残余重吸收 `unlink`） |
+| 因果与时间状态场 | `state_field.hpp` | `(EntityId, SeqNo)` 主索引、即时/延迟桶/UTC 周期槽、结合律热键合并（转 `SupersededByCoalesce` 墓碑）、双路径因果前驱屏障、跨代 `known_seq` 无条件合并、游标导出、连续未结算下界与 $O(|E_{\text{active}}|)$ 活跃实体游标 |
+| 去中心化同步与所有权 | `sync_protocol.hpp` | 端序安全 88B UDP 帧、零填充 HMAC 鉴权与 `sender_boot_id` 防重放、MTU 分片与有界重组表、不可绕过多态 `fsync`-before-send、Mass-1 所有权与 `+2` 迟滞再均衡、Suspect-Probe-Fence 与连续全局 GC 水位门禁 |
+| 守恒配额与汇点接口 | `permit_field.hpp`, `sink_interface.hpp` | `initial_member_nodes` 确定性划分、`(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn`、存活环确定性单接管、汇点按桶围栏/按槽认领/撤销在途保护接口 |
 
 ### 6.2 四项多进程故障验证基准（状态：规划中，尚未执行）
 
 > 以下 4 项基准均**尚未编写与执行**，当前无任何实测数据。
 
-1. **Bench 1 — `SIGKILL` 崩溃恢复与 `fsync`-before-send 一致性**：多进程随机注入 `SIGKILL`，验证 `SlabFileBackend` 尾部半帧容错、任意序 $\sqcup$ 重建、`fsync`-before-send 无脑裂无双执行。
-2. **Bench 2 — 网络分区与单节点失效按槽位围栏接管**：隔离单节点触发 `Suspect-Probe-Fence`，验证仅死节点槽位被递增回收、存活节点在途执行零停顿、全量 `known_seq` 传播无跨桶 GC 死锁。
-3. **Bench 3 — 热键突发与跨通道拥塞下的守恒配额与活跃窗口合并**：混合即时流、延迟桶与 UTC 周期槽高压写入，验证下游并发严格 $\le C_{\max}$、无需求抖动活锁、活跃窗口热键合并按预期生效。
-4. **Bench 4 — 时钟偏斜边界、硬时间/日期截止窗与执行/撤销竞态仲裁**：在 $|\Delta t| < \Delta_{\text{seal}}$ 条件下并发注入执行、撤销与超 `hard_deadline_utc_ms` 任务，验证 `Executed` / `Revoked` 严格互斥、过期任务零放行、双路径因果前驱屏障零越序。
+1. **Bench 1 — `SIGKILL` 崩溃恢复与 `fsync`-before-send 一致性**：多进程随机注入 `SIGKILL`，验证 `SlabFileBackend` 尾部半帧截断与段中损坏硬报错、目录 `fsync` 保护的残余重吸收 `unlink`、任意序 $\sqcup$ 重建、`fsync`-before-send 无脑裂无双执行。
+2. **Bench 2 — 网络分区与单节点失效按桶/按槽围栏接管**：隔离单节点触发 `Suspect-Probe-Fence`，验证仅死节点槽位经 `try_claim_slot` 递增回收、单桶接管不误拒无关活跃桶、存活节点在途执行零停顿、跨代无条件 `known_seq` 合并与连续全局 GC 门禁无死锁。
+3. **Bench 3 — 热键突发与跨通道拥塞下的守恒配额与结合律热键合并**：混合即时流、延迟桶与 UTC 周期槽高压写入，验证下游并发严格 $\le C_{\max}$、无需求抖动活锁、乱序热键合并自动生成 `SupersededByCoalesce` 墓碑且因果游标零死锁。
+4. **Bench 4 — 有界时钟偏斜封口边界与在途执行/撤销竞态仲裁**：在 $|\Delta t| < \Delta_{\text{seal}}$ 条件下并发注入执行、显式撤销与热键覆盖撤销，验证 `Executed` / `Revoked` 严格互斥、撤销在途执行保护（$m \notin \text{sink\_active}$）生效、双路径因果前驱屏障零越序。
 
 ### 6.3 显式非目标（Explicit Non-Goals）
 

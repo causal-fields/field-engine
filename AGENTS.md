@@ -9,16 +9,16 @@
   - 不得将需要线性一致下游仲裁才能成立的互斥终态（`Executed` vs `Revoked`）误称为“纯并半格收敛”；
   - 不得将受活跃实体规模约束的实体游标开销（$O(|E_{\text{active}}|)$）简写为无条件 $O(1)$；
   - 不得将单机回环或受控多进程基准结论外推为跨地域生产级 SLA。
-- **如实披露前置条件与局限**：所有前置依赖（线性一致下游汇点、有界时钟偏斜窗口 $|\Delta t| < \Delta_{\text{seal}}$、纯 UTC 单调时间边界、存储持久化顺序）与已知退化边界，必须在 `DESIGN.md` 与 `README.md` 显著位置集中说明。
+- **如实披露前置条件与局限**：所有前置依赖（线性一致下游汇点、有界时钟偏斜窗口 $|\Delta t| < \Delta_{\text{seal}}$、纯 UTC 单调时间基准、存储持久化与目录 `fsync` 顺序）与已知退化边界，必须在 `DESIGN.md` 与 `README.md` 显著位置集中说明。
 - **未执行项明确标注**：尚未编写或尚未运行的测试、Sanitizer 检验与多进程基准，必须显式标注为“规划中 / 尚未执行”，严禁预填估算数据。
 
 ## 2. 领域无关（Domain-Agnostic）约束
 
 - 全部核心代码、协议字段、头文件注释、测试用例与架构文档必须严格保持领域无关，统一采用通用分布式系统术语：
-  - `entity_id`、`seq`、`task_id`、`coalescing_key`、`bucket_id`
+  - `entity_id`、`seq`、`task_id`、`coalescing_key`、`due_bucket`、`bucket_id`
   - `RevokeTombstone`（单调撤销墓碑）、`EntityCursor`（实体因果游标）、`FieldSlab`（不可变场切片）
-  - `permit`、`permit_slot_id`、`slot_gen`、`LocalPermitTurn`
-  - `utc_slot_ts`、`not_before_utc_ms`、`hard_deadline_utc_ms`、`valid_from_utc_ms`、`valid_until_utc_ms`
+  - `permit`、`permit_slot_id`、`slot_gen`、`slot_handoff_seq`、`LocalPermitTurn`
+  - `utc_slot_ts`、`clock_skew_seal_ms`、`sender_boot_id`
   - `linearizable sink`（线性一致下游仲裁汇点）
 - 严禁与特定垂直行业或交易业务流程强关联；全部示例与基准均以抽象实体因果序列、离散时间桶调度与守恒并发配额建模。
 
@@ -39,31 +39,30 @@
 
 - 内存快照、磁盘追加段文件与对端 UDP 网络同步必须共享同一套不可变二进制 `FieldSlab` 帧格式，且所有状态吸收与崩溃恢复均通过同一个幂等、交换、结合的单调并算子 $\sqcup$ 完成。
 - **严禁架构退化为**：独立 WAL 日志 + 独立冷时间桶归档器 + 独立墓碑存储文件 + 后台全量 LSM/B-Tree 压实树的多套割裂状态机。
-- 存储后端（`InMemoryBackend` 与 `SlabFileBackend`）必须可在零核心算法修改的前提下切换。
+- 存储后端（`InMemoryBackend` 与 `SlabFileBackend`）必须可在零核心算法修改的前提下切换；恢复阶段必须严格区分活跃段尾部半帧（截断至最后一个合法切片边界）与段中校验/长度损坏（返回硬错误 `Corruption`，严禁静默跳过）。
 
 ### 4.2 严禁中心化与全局停顿锁
 
-- 严禁偷偷引入中心化主调度器、全局分布式锁表或全集群 Stop-The-World（STW）排空锁。
-- 多配额节点故障接管必须采用**按槽位代际围栏**（`permit_slot_id` + `slot_gen`）或有界僵尸租约过期机制，仅回收已判定失效节点名下持有的配额槽位，严禁通过全局清空或冻结存活节点在途任务来换取实现简便。
+- 严禁偷偷引入中心化主调度器、全局分布式锁表、单一全局代际锁或全集群 Stop-The-World（STW）排空锁。
+- 下游汇点必须实施**按桶所有权围栏**（`sink_bucket_gen[bucket_id]`）与**按槽位原子认领**（`try_claim_slot(slot_id, new_slot_gen, new_owner)`），仅等待受影响单一槽位的在途执行/租约，严禁通过全局清空或冻结存活节点在途任务来换取实现简便。
 
 ### 4.3 核心场语义不可静默削弱
 
 后续实现与重构必须完整保留以下原生场语义，不得为局部便利静默阉割：
 
-- **活跃窗口热键合并**：在活跃桶窗口内按 `(entity_id, coalescing_key)` 单调合并未结算更新；
-- **单调撤销抑制**：`RevokeTombstone` 随 `FieldSlab` 传播，并在调度触发、本地结算与汇点仲裁路径上持续生效；
-- **双路径因果前驱屏障**：执行路径与撤销结算路径均须校验 `seq - 1` 已结算后方可推进实体游标；
-- **跨通道守恒并发配额**：即时流、延迟桶与 UTC 周期槽共享总额 `CMax` 的守恒配额池，使用单调通量账本（`sent[i][j]` / `recv[j][i]`）与局部轮次戳 `LocalPermitTurn` 防需求抖动活锁；
-- **`fsync`-before-send 持久化顺序**：所有权移交、配额转出或围栏接管状态对外发包前，必须在持久后端完成落盘同步；
-- **跨桶 `known_seq` 传播与安全恢复剪枝**：故障围栏接管与节点重连必须携带完整 `known_seq` 向量以防跨桶 GC 死锁；恢复剪枝严禁使用无关对端的本地水位裁剪本地未结算记录；
-- **冷启动观察者保护**：纯内存或无本地持久态节点冷重启时，必须先以观察者模式同步既有代际、水位与通量状态，禁止以初始零态直接参与写入或接管。
+- **节点互斥严格全序选票**：`EpochGen` 与 `SlotGen` 统一编码为 `(round << 16) | owner_node_id`，彻底消除同代平局；
+- **结合律活跃窗口热键合并**：以 `(EntityId, SeqNo)` 为主索引，按 `(entity_id, coalescing_key)` 单调水位确定性将被覆盖旧序号转为 `RevokeTombstone(SupersededByCoalesce)` 经汇点按序撤销结算，严禁直接删旧记录导致因果死锁；
+- **单调撤销与在途保护**：`RevokeTombstone` 携带 `target_due_bucket` 随 `FieldSlab` 传播，汇点 `try_revoke` 必须原子校验前驱已结算、目标不在途执行（$m \notin \text{sink\_active}$）、目标仍未决与按桶围栏；
+- **双路径因果前驱屏障与游标导出**：执行路径与撤销结算路径均须校验 `seq - 1` 已结算后方可推进实体游标，且游标推进与关闭均返回 `EntityCursorRecord` 持久化复制；
+- **跨通道守恒并发配额**：`initial_member_nodes` 确定性划分 `[0, CMax)`，通过 `(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn` 与存活环确定性单接管方保证守恒与防活锁；
+- **不可绕过的 `fsync`-before-send 持久化顺序**：所有权移交、配额转出或围栏接管状态对外发包前，必须无条件经由 `StorageBackend::flush_and_sync()` 完成落盘同步，且段回收严格执行“写新段 -> 段 `fsync` -> 目录 `fsync` -> `unlink` 旧段 -> 目录 `fsync`”；
+- **跨代无条件 `known_seq` 合并、连续全局 GC 与安全恢复剪枝**：`OwnershipLeaseRecord` 合并必须跨全部代际对 `known_seq` 无条件取 $\max$；全局 GC 水位仅跨全部未围栏对端连续推进；恢复剪枝严禁使用无关对端本地水位裁剪本地未结算记录；
+- **不可绕过的冷启动观察者保护**：无本地持久态节点冷重启时，必须先以观察者模式吸收经校验的 `known_seq`、活跃游标、桶租约与配额通量账本后方可参与写入；全新空集群启动须通过显式 `bootstrap_initial_cluster()` 路径。
 
-### 4.4 硬时间与日期限制不可绕过
+### 4.4 纯 UTC 单调时间与有界时钟偏斜封口
 
-- 所有延迟桶与周期调度统一采用无夏令时歧义的纯 UTC 整数毫秒时间戳（`int64_t`），严禁依赖本地时区或含夏令时跳变的墙钟解析。
-- 入口写入与调度推进必须强制执行硬时间窗（`not_before_utc_ms`、`hard_deadline_utc_ms`）与硬日期/最大地平线限制（`valid_from_utc_ms`、`valid_until_utc_ms`、`max_horizon_ms`）：
-  - 超过 `hard_deadline_utc_ms` 仍未执行的任务必须确定性转为过期撤销，禁止延迟放行陈旧任务；
-  - 超出合法 UTC 日期上下界或最大未来地平线的写入必须在入口直接拒绝，防止脏时间戳污染 `Far` 通道与 GC 水位。
+- 所有原生延迟桶（`due_bucket`）与周期槽（`sched:<job_id>:<utc_slot_ts>`）统一采用无夏令时歧义的纯 UTC 整数毫秒时间戳（`int64_t`），严禁依赖本地时区或含夏令时跳变的墙钟解析。
+- 延迟桶触发严格执行有界时钟偏斜封口边界（`bucket_end_utc_ms + clock_skew_seal_ms`）；不在协议层引入范围外的任意年份区间或固定天数硬编码预设。
 
 ### 4.5 硬修轮次上限（防越修越偏/退化）
 

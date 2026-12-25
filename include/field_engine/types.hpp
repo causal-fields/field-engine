@@ -1,5 +1,6 @@
 #pragma once
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 
@@ -15,16 +16,47 @@ using EpochGen = uint64_t;
 using SlotId = uint32_t;
 using SlotGen = uint64_t;
 using SlabSeq = uint64_t;
+using SegmentId = uint64_t;
 using PermitTurn = uint64_t;
 using UtcMs = int64_t;
 
-// Hard UTC calendar date-time boundaries (milliseconds since 1970-01-01T00:00:00Z).
-// Default valid range: 2020-01-01T00:00:00Z .. 2100-01-01T00:00:00Z.
-inline constexpr UtcMs kDefaultMinValidUtcMs = 1577836800000LL;
-inline constexpr UtcMs kDefaultMaxValidUtcMs = 4102444800000LL;
+// Strictly totally ordered node-disjoint ballot encoding for EpochGen and SlotGen:
+//   ballot = (round << 16) | owner_node_id
+// Distinct nodes can never produce an equal ballot at the same round (zero same-gen ties).
+inline constexpr unsigned kBallotOwnerShift = 16U;
+inline constexpr uint64_t kBallotOwnerMask = 0xFFFFULL;
+inline constexpr NodeId kMaxBallotNodeId = 0xFFFFU;
+inline constexpr uint64_t kMaxBallotRound = 0x0000FFFFFFFFFFFFULL;
 
-// Default hard upper cap on future scheduling horizon (366 days in ms).
-inline constexpr int64_t kDefaultMaxHorizonMs = 366LL * 24LL * 3600LL * 1000LL;
+[[nodiscard]] constexpr bool is_valid_ballot_node_id(NodeId owner_node_id) noexcept {
+    return owner_node_id <= kMaxBallotNodeId;
+}
+
+[[nodiscard]] constexpr uint64_t make_ballot(uint64_t round, NodeId owner_node_id) noexcept {
+    return ((round & kMaxBallotRound) << kBallotOwnerShift) |
+           (static_cast<uint64_t>(owner_node_id) & kBallotOwnerMask);
+}
+
+[[nodiscard]] constexpr uint64_t ballot_round(uint64_t ballot) noexcept {
+    return ballot >> kBallotOwnerShift;
+}
+
+[[nodiscard]] constexpr NodeId ballot_owner(uint64_t ballot) noexcept {
+    return static_cast<NodeId>(ballot & kBallotOwnerMask);
+}
+
+[[nodiscard]] constexpr uint64_t next_ballot_above(uint64_t current_ballot,
+                                                   NodeId new_owner_node_id) noexcept {
+    return make_ballot(ballot_round(current_ballot) + 1ULL, new_owner_node_id);
+}
+
+[[nodiscard]] constexpr EpochGen make_epoch_gen(uint64_t round, NodeId owner_node_id) noexcept {
+    return make_ballot(round, owner_node_id);
+}
+
+[[nodiscard]] constexpr SlotGen make_slot_gen(uint64_t round, NodeId owner_node_id) noexcept {
+    return make_ballot(round, owner_node_id);
+}
 
 // Default bounded clock-skew seal margin (|delta_t| < delta_seal).
 inline constexpr int64_t kDefaultClockSkewSealMs = 250LL;
@@ -43,12 +75,16 @@ enum class ChannelKind : uint8_t {
     PeriodicUtc = 2,
 };
 
+enum class RevokeReason : uint32_t {
+    Unspecified = 0,
+    ExplicitCancel = 1,
+    SupersededByCoalesce = 2,
+};
+
 enum class StatusCode : uint8_t {
     Ok = 0,
     InvalidArgument,
-    OutOfTimeBounds,
-    HorizonExceeded,
-    Expired,
+    Corruption,
     CorruptedFrame,
     ChecksumMismatch,
     AuthFailed,
@@ -59,8 +95,11 @@ enum class StatusCode : uint8_t {
     AlreadySettled,
     ConflictRevoked,
     ConflictExecuted,
+    InFlightConflict,
+    SlotClaimConflict,
     NoPermitAvailable,
     ObserverColdStart,
+    FragmentBufferFull,
     IoError,
     NotImplemented,
 };
@@ -91,48 +130,44 @@ struct Result {
     }
 };
 
-// Per-task hard execution window in pure UTC milliseconds (DST-free).
-// hard_deadline_utc_ms == 0 means no explicit deadline beyond cluster horizon.
-struct TimeWindowBound {
-    UtcMs not_before_utc_ms{0};
-    UtcMs hard_deadline_utc_ms{0};
+// Primary causal identity key indexing both StateField and SinkInterface.
+// Valid entity sequence numbers are 1-based (seq >= 1); initial settled_seq is 0.
+struct EntitySeqKey {
+    EntityId entity_id{0};
+    SeqNo seq{0};
 
-    [[nodiscard]] constexpr bool is_valid(UtcMs min_utc_ms = kDefaultMinValidUtcMs,
-                                          UtcMs max_utc_ms = kDefaultMaxValidUtcMs) const noexcept {
-        if (not_before_utc_ms < min_utc_ms || not_before_utc_ms > max_utc_ms) {
-            return false;
-        }
-        if (hard_deadline_utc_ms != 0) {
-            if (hard_deadline_utc_ms < not_before_utc_ms || hard_deadline_utc_ms > max_utc_ms) {
-                return false;
-            }
-        }
-        return true;
-    }
+    [[nodiscard]] constexpr auto operator<=>(const EntitySeqKey&) const noexcept = default;
+};
 
-    [[nodiscard]] constexpr bool is_ready(UtcMs now_utc_ms) const noexcept {
-        return now_utc_ms >= not_before_utc_ms;
-    }
-
-    [[nodiscard]] constexpr bool is_expired(UtcMs now_utc_ms) const noexcept {
-        return hard_deadline_utc_ms != 0 && now_utc_ms >= hard_deadline_utc_ms;
+struct EntitySeqKeyHash {
+    [[nodiscard]] constexpr std::size_t operator()(const EntitySeqKey& key) const noexcept {
+        uint64_t h = key.entity_id ^ (key.seq * 0x9E3779B97F4A7C15ULL);
+        h ^= h >> 30U;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27U;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31U;
+        return static_cast<std::size_t>(h);
     }
 };
 
-// Hard UTC calendar date-time validity window for periodic UTC slot schedules.
-struct DateRangeBound {
-    UtcMs valid_from_utc_ms{0};
-    UtcMs valid_until_utc_ms{0};
+// Hot-key coalescing group key within an entity.
+struct CoalesceGroupKey {
+    EntityId entity_id{0};
+    CoalescingKey coalescing_key{0};
 
-    [[nodiscard]] constexpr bool is_valid(UtcMs min_utc_ms = kDefaultMinValidUtcMs,
-                                          UtcMs max_utc_ms = kDefaultMaxValidUtcMs) const noexcept {
-        return valid_from_utc_ms >= min_utc_ms &&
-               valid_until_utc_ms <= max_utc_ms &&
-               valid_from_utc_ms < valid_until_utc_ms;
-    }
+    [[nodiscard]] constexpr auto operator<=>(const CoalesceGroupKey&) const noexcept = default;
+};
 
-    [[nodiscard]] constexpr bool contains(UtcMs slot_utc_ms) const noexcept {
-        return slot_utc_ms >= valid_from_utc_ms && slot_utc_ms < valid_until_utc_ms;
+struct CoalesceGroupKeyHash {
+    [[nodiscard]] constexpr std::size_t operator()(const CoalesceGroupKey& key) const noexcept {
+        uint64_t h = key.entity_id ^ (key.coalescing_key * 0x9E3779B97F4A7C15ULL);
+        h ^= h >> 30U;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27U;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31U;
+        return static_cast<std::size_t>(h);
     }
 };
 

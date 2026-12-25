@@ -42,7 +42,7 @@ $(BUILD_DIR)/obj/%.o: src/%.cpp $(HEADERS)
 header-check:
 	@for h in $(HEADERS); do \
 		echo "Checking $$h"; \
-		$(CXX) $(CXXFLAGS) -x c++ -fsyntax-only "$$h" || exit 1; \
+		printf '#include "%s"\n' "$$h" | $(CXX) $(CXXFLAGS) -x c++ -fsyntax-only - || exit 1; \
 	done
 	@echo "All headers passed syntax check with $(CXX)."
 
