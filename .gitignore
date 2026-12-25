@@ -1,0 +1,26 @@
+# Build directories and artifacts
+build/
+build-*/
+cmake-build-*/
+.build/
+*.o
+*.obj
+*.a
+*.so
+*.dylib
+*.d
+compile_commands.json
+
+# Runtime data and logs
+*.slab
+*.seg
+*.log
+results/tmp/
+
+# OS and editor metadata
+.DS_Store
+.vscode/
+.idea/
+.cache/
+*.swp
+*~
