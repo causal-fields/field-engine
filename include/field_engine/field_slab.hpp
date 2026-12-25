@@ -77,7 +77,9 @@ struct TaskRecord {
 
 // Monotone revocation tombstone targeting (entity_id, target_seq) in target_due_bucket.
 // Note: auto-generated RevokeReason::SupersededByCoalesce tombstones MUST set deterministic
-// revoked_at_utc_ms = 0 so independent coalescing across nodes yields byte-identical joins.
+// revoked_at_utc_ms = 0 and retain superseded_coalesce_version / superseded_coalescing_key
+// so independent coalescing across nodes satisfies strict semilattice associativity without
+// leaking fields into permanent revocations (Unspecified / ExplicitCancel).
 struct RevokeTombstoneRecord {
     EntityId entity_id{0};
     SeqNo target_seq{0};
@@ -85,6 +87,8 @@ struct RevokeTombstoneRecord {
     BucketId target_due_bucket{0};
     UtcMs revoked_at_utc_ms{0};
     RevokeReason reason{RevokeReason::ExplicitCancel};
+    uint64_t superseded_coalesce_version{0};
+    CoalescingKey superseded_coalescing_key{0};
 };
 
 struct EntityCursorRecord {

@@ -2,8 +2,8 @@
 
 `field-engine` 是一个基于 C++20、零外部依赖的去中心化因果任务调度与守恒并发控制引擎原型。
 
-> **当前阶段：`v0.1.0-scaffold`（仓库规范、架构规约与已完成契约收敛的 C++20 头文件接口骨架）**。
-> 核心 `.cpp` 实现、单元测试、Sanitizer 校验与 4 项多进程故障验证基准均**尚未编写与执行**，本仓库目前不包含任何实测基准数据。
+> **当前阶段：`v0.1.0-alpha`（Stage 3 核心 C++20 内核实现 + 第 1 轮红队硬修完成）**。
+> 核心 `.cpp` 模块与 10 组单元测试/性质测试已完成，并在 macOS `arm64`（Apple clang 21，Release / ASan+UBSan / CMake+CTest）与 Linux `x86_64`（GCC 11.4，Release / ASan+UBSan）实测 10/10 通过、零编译告警；Bench 1–4 多进程故障验证基准**尚未编写与执行**，本仓库目前不包含任何基准吞吐/延迟实测数据。
 
 ## 仓库约束与架构文档
 
@@ -13,9 +13,9 @@
 ## 核心设计摘要
 
 - **统一不可变 `FieldSlab`**：内存快照、磁盘追加段（`Near`/`Far` 双地平线）与对端 UDP 同步复用同一套端序安全二进制帧与单调并算子 $\sqcup$，零 WAL 双写、零独立墓碑文件、零后台全量压实树。
-- **双后端零算法切换**：支持 `InMemoryBackend`（不可绕过的冷启动观察者保护）与 `SlabFileBackend`（macOS `F_FULLFSYNC` / Linux `fdatasync`、目录 `fsync` 保护的残余重吸收 `unlink`、尾部半帧截断与段中损坏硬报错、任意序 $\sqcup$ 崩溃恢复）。
-- **因果状态场与原生时间通道**：以 `(EntityId, SeqNo)` 为主索引统一承载即时因果流、有界时钟偏斜延迟桶（`due_bucket`，$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`），通过结合律热键合并（转 `SupersededByCoalesce` 墓碑按序撤销）避免因果死锁，并明确区分场内并半格收敛与下游线性一致汇点仲裁（按桶围栏、按槽认领与撤销在途执行保护）。
-- **去中心化同步与守恒配额**：端序安全 88B UDP 帧 + 零填充覆盖的自包含 `HMAC-SHA256` + `sender_boot_id` 防重放窗口、MTU 分片与有界重组表、不可绕过多态 `fsync`-before-send、Mass-1 所有权与 `+2` 迟滞再均衡、跨代无条件 `known_seq` 合并与连续全局 GC 水位门禁，以及按 `(slot_gen, slot_handoff_seq)` 全序通量与存活环确定性单接管方管理的跨通道守恒并发配额池 `CMax`。
+- **双后端零算法切换**：支持 `InMemoryBackend`（不可绕过的冷启动观察者保护、有界封口段淘汰）与 `SlabFileBackend`（`.active` / `.slab` 原子封口重命名、macOS `F_FULLFSYNC` 严格失败 / Linux `fdatasync`、写盘失败回滚、目录 `fsync` 保护的残余重吸收 `unlink`、仅 `.active` 允许尾部半帧截断而 `.slab` 损坏硬报错、任意序 $\sqcup$ 崩溃恢复）。
+- **因果状态场与原生时间通道**：以 `(EntityId, SeqNo)` 为主索引统一承载即时因果流、有界时钟偏斜 1-based 延迟桶（`due_bucket`，$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`），通过严格并半格算子与结合律热键合并（60B `RevokeTombstoneRecord`、确定性闭包与 `SupersededByCoalesce` 墓碑按序撤销）避免因果死锁，以 `confirmed_gc_watermark_` 阻断已回收旧桶复活，并明确区分场内并半格收敛与下游线性一致汇点仲裁（按桶围栏、按槽认领与撤销/GC 在途执行保护）。
+- **去中心化同步与守恒配额**：端序安全 88B UDP 帧 + 零填充覆盖的自包含 `HMAC-SHA256` + `sender_boot_id` 1024-bit 防重放窗口、MTU 分片与有界重组表、不可绕过多态 `fsync`-before-send、强制冷启动 `ColdStartObserver` 与原子引导提升、Mass-1 所有权与 `+2` 迟滞再均衡、跨代无条件 `known_seq` 合并、`Suspect -> TakingOver -> confirm_peer_fenced()` 与 `cluster_members`/`peer_sealed_bucket` 连续全局 GC 水位门禁，以及带 `lease_id` 防双释放与 `LocalPermitTurn` 需求调度的跨通道守恒并发配额池 `CMax`。
 
 ## 目录结构
 
@@ -25,51 +25,65 @@ field-engine/
 ├── DESIGN.md                           # C++20 架构规约与验证基准规划
 ├── README.md                           # 本文件
 ├── CMakeLists.txt                      # CMake 3.16+ C++20 构建配置（支持 ASan/UBSan）
-├── Makefile                            # 零依赖极简 Makefile（支持 g++ / clang++）
+├── Makefile                            # 零依赖极简 Makefile（支持 g++ / clang++，隔离构建目录）
 ├── .gitignore
-└── include/
-    └── field_engine/
-        ├── types.hpp                   # 基础标量类型、节点互斥选票编码、主键与状态码
-        ├── crypto_crc.hpp              # 自包含 C++20 CRC32C 与 HMAC-SHA256 接口
-        ├── field_slab.hpp              # 统一不可变 FieldSlab 二进制头、记录与并算子声明
-        ├── storage_backend.hpp         # StorageBackend 抽象与 InMemory/SlabFile 后端声明
-        ├── state_field.hpp             # 因果状态场、结合律热键合并、周期槽与双路径屏障接口
-        ├── permit_field.hpp            # 守恒配额场、全序通量账本与确定性单接管围栏接口
-        ├── sync_protocol.hpp           # 88B UDP+HMAC 帧、分片重组、fsync-before-send 与 GC 门禁
-        └── sink_interface.hpp          # 按桶围栏、按槽认领与撤销在途保护的线性一致汇点接口
+├── include/
+│   └── field_engine/
+│       ├── types.hpp                   # 基础标量类型、节点互斥选票编码与溢出检查、主键与状态码
+│       ├── crypto_crc.hpp              # 自包含 C++20 CRC32C 与 HMAC-SHA256 接口
+│       ├── field_slab.hpp              # 统一不可变 FieldSlab 二进制头、6 类记录与并算子声明
+│       ├── storage_backend.hpp         # StorageBackend 抽象与 InMemory/SlabFile 后端声明
+│       ├── state_field.hpp             # 因果状态场、结合律热键合并、周期槽、GC 水位与双路径屏障
+│       ├── permit_field.hpp            # 守恒配额场、全序通量账本、需求调度与确定性单接管围栏
+│       ├── sync_protocol.hpp           # 88B UDP+HMAC 帧、1024-bit 防重放、分片重组与 GC 门禁
+│       └── sink_interface.hpp          # 按桶围栏、按槽认领与撤销/GC 在途保护的线性一致汇点接口
+├── src/
+│   ├── CMakeLists.txt
+│   ├── crypto_crc.cpp
+│   ├── field_slab.cpp
+│   ├── storage_backend.cpp
+│   ├── state_field.cpp
+│   ├── permit_field.cpp
+│   ├── sync_protocol.cpp
+│   └── sink_interface.cpp
+└── tests/
+    ├── CMakeLists.txt
+    └── test_field_engine.cpp           # 10 组单元、并半格性质、并发、EFBIG 回滚与 3 节点 E2E 回归测试
 ```
 
-## 跨平台与零依赖构建（规划）
+## 跨平台与零依赖构建
 
 目标平台与编译器（仅依赖 C++20 STL + POSIX API，无 OpenSSL/Boost 等外部库）：
 
 - macOS：`arm64`，Apple clang 21+，`F_FULLFSYNC`
 - Linux：`x86_64`，GCC 11.4+ / Clang，`fdatasync`
 
-### 方式一：CMake（推荐）
+### 方式一：CMake
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
+ctest --test-dir build --output-on-failure
 
 # 启用 AddressSanitizer 与 UndefinedBehaviorSanitizer
 cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug -DFIELD_ENGINE_SANITIZERS=ON
 cmake --build build-san -j
+ctest --test-dir build-san --output-on-failure
 ```
 
 ### 方式二：零依赖 Makefile（适用于仅有 g++/clang++ 与 make 的环境）
 
 ```bash
-# 默认 clang++，可显式切换 CXX=g++
-make CXX=g++ header-check
-make CXX=clang++ SANITIZERS=1
+# 默认 c++（macOS Apple clang），Linux 可显式切换 CXX=g++
+make header-check && make test && make asan-test
+make CXX=g++ header-check && make CXX=g++ test && make CXX=g++ asan-test
 ```
 
 ## 验证状态
 
 | 验证项 | 当前状态 | 说明 |
 | --- | --- | --- |
-| 单元测试与 `ASan`/`UBSan` | 未执行（Planned） | 待核心 `.cpp` 实现完成后执行 |
+| 单元测试、性质测试与 `ASan`/`UBSan` | **已通过（10/10）** | macOS `arm64`（Apple clang 21，Release / ASan+UBSan / CMake+CTest）与 Linux `x86_64`（GCC 11.4，Release / ASan+UBSan）均 10/10 通过、零编译告警 |
 | Bench 1：`SIGKILL` 崩溃恢复与 `fsync`-before-send | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
 | Bench 2：网络分区与按桶/按槽围栏接管 | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
 | Bench 3：热键突发、结合律合并与跨通道守恒配额 | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |

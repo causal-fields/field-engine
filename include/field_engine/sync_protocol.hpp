@@ -7,6 +7,7 @@
 #include <span>
 #include <type_traits>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "field_engine/crypto_crc.hpp"
@@ -32,7 +33,8 @@ enum class NodeRoleState : uint8_t {
 enum class PeerHealthState : uint8_t {
     Alive = 0,
     Suspect = 1,
-    Fenced = 2,
+    TakingOver = 2,
+    Fenced = 3,
 };
 
 enum class UdpMessageKind : uint8_t {
@@ -89,11 +91,13 @@ static_assert(offsetof(UdpFrameHeader, hmac_sha256) == 56U);
 // MUST only be consulted AFTER HMAC-SHA256 verification succeeds:
 //   - sender_boot_id > peer_boot_id: advance peer_boot_id, reset window, accept
 //   - sender_boot_id < peer_boot_id: reject (ReplayDetected)
-//   - sender_boot_id == peer_boot_id: 64-packet sliding bitmap check
+//   - sender_boot_id == peer_boot_id: 1024-packet sliding bitmap check
+//     (seen_bitmap mirrors seen_words[0] for backward compatibility).
 struct ReplayWindowState {
     uint64_t peer_boot_id{0};
     uint64_t highest_seq{0};
     uint64_t seen_bitmap{0};
+    std::array<uint64_t, 16U> seen_words{};
 
     [[nodiscard]] bool accept(uint64_t sender_boot_id, uint64_t packet_seq) noexcept;
 };
@@ -184,6 +188,14 @@ struct ObserverBootstrapSnapshot {
     bool verified_from_cluster_and_sink{false};
 };
 
+struct PeerUnsettledBoundReport {
+    uint64_t peer_boot_id{0};
+    uint64_t report_seq{0};
+    BucketId peer_sealed_bucket{0};
+    std::optional<BucketId> min_unsettled_bucket{};
+    UtcMs observed_utc_ms{0};
+};
+
 struct SyncProtocolConfig {
     // Valid node IDs MUST satisfy is_valid_ballot_node_id() ([1, 0xFFFF]);
     // kInvalidNodeId (0) is reserved as unassigned sentinel and rejected by validation.
@@ -197,6 +209,9 @@ struct SyncProtocolConfig {
     // Safe per-fragment payload cap: 88B header + 1112B payload = 1200B UDP datagram.
     std::size_t max_udp_payload_bytes{1112U};
     FragmentReassemblyConfig reassembly_config{};
+    // Known cluster membership (including peers that have not yet spoken);
+    // GC watermark cannot advance while any non-Fenced member has not reported.
+    std::vector<NodeId> cluster_members{};
 };
 
 // Decentralized peer synchronization coordinator implementing:
@@ -243,6 +258,21 @@ public:
     // confirmed_gc_watermark_ = max(confirmed_gc_watermark_, sink_confirmed_gc_watermark).
     [[nodiscard]] Status restore_recovered_state(const StateField& state,
                                                  BucketId sink_confirmed_gc_watermark);
+    [[nodiscard]] Status restore_recovered_state(const StateField& state,
+                                                 const PermitField& permits,
+                                                 BucketId sink_confirmed_gc_watermark);
+
+    // Register a known cluster member so GC cannot advance until it reports or is Fenced.
+    [[nodiscard]] Status register_cluster_member(NodeId peer_id);
+
+    // Explicitly transition a TakingOver peer to Fenced ONLY after sink-confirmed
+    // bucket lease handoff and permit slot takeover have completed.
+    [[nodiscard]] Status confirm_peer_fenced(NodeId peer_id);
+
+    // Re-admit a previously Fenced peer when it rejoins with a strictly newer boot_id.
+    [[nodiscard]] Status confirm_peer_rejoin(NodeId peer_id,
+                                             uint64_t new_boot_id,
+                                             UtcMs now_utc_ms);
 
     // Absorb all OwnershipLeaseRecord entries from an inbound or recovered FieldSlab into
     // SyncCoordinator::bucket_leases_ using max(epoch_gen) ownership and unconditional
@@ -262,6 +292,9 @@ public:
     // per-peer sender_boot_id replay window.
     [[nodiscard]] Result<DecodedUdpFrame> verify_and_decode_inbound(
         std::span<const uint8_t> datagram);
+    [[nodiscard]] Result<DecodedUdpFrame> verify_and_decode_inbound(
+        std::span<const uint8_t> datagram,
+        UtcMs now_utc_ms);
 
     // End-to-end authenticated slab receive: verify per-frame HMAC and replay window,
     // buffer into the bounded FragmentReassemblyTable, and verify full FieldSlab CRC32C
@@ -289,6 +322,8 @@ public:
     void record_peer_unsettled_bound(NodeId peer_id,
                                      std::optional<BucketId> min_unsettled_bucket,
                                      UtcMs now_utc_ms);
+    void record_peer_unsettled_bound(NodeId peer_id,
+                                     const PeerUnsettledBoundReport& report);
 
     // Aggregate local and all un-fenced peers' unsettled lower bounds to compute the
     // highest contiguous, globally settled bucket watermark (never jumps over any
@@ -308,6 +343,10 @@ private:
         UtcMs last_heard_utc_ms{0};
         ReplayWindowState replay_window{};
         bool has_reported_unsettled_bound{false};
+        uint64_t bound_boot_id{0};
+        uint64_t bound_report_seq{0};
+        UtcMs bound_observed_utc_ms{0};
+        std::optional<BucketId> peer_sealed_bucket{};
         std::optional<BucketId> min_unsettled_bucket{};
     };
 
@@ -319,6 +358,7 @@ private:
     uint64_t next_slab_id_{1U};
     std::unordered_map<BucketId, OwnershipLeaseRecord> bucket_leases_{};
     std::unordered_map<NodeId, PeerTracker> peers_{};
+    std::unordered_set<NodeId> cluster_members_{};
     FragmentReassemblyTable reassembly_table_{};
 };
 

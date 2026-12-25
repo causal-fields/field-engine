@@ -61,12 +61,12 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
     const auto settled_it = settled_seq_.find(task.entity_id);
     const SeqNo cur_settled = (settled_it == settled_seq_.end()) ? 0ULL : settled_it->second;
     const auto bgen_it = sink_bucket_gen_.find(fence.bucket_id);
-    const EpochGen cur_bgen = (bgen_it == sink_bucket_gen_.end()) ? 0ULL : bgen_it->second;
+    EpochGen observed_bgen = (bgen_it == sink_bucket_gen_.end()) ? 0ULL : bgen_it->second;
     const auto slot_it = slots_.find(fence.permit_slot_id);
     const SlotGen cur_sgen = (slot_it == slots_.end()) ? 0ULL : slot_it->second.slot_gen;
 
     auto make_result = [&](StatusCode code, TerminalOutcome outcome) {
-        return SinkArbitrationResult{Status::Error(code), outcome, cur_bgen,
+        return SinkArbitrationResult{Status::Error(code), outcome, observed_bgen,
                                      sink_gc_watermark_,  cur_sgen, cur_settled};
     };
 
@@ -82,7 +82,7 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
         return make_result(StatusCode::BelowGcWatermark, TerminalOutcome::Pending);
     }
 
-    if (fence.owner_gen < cur_bgen) {
+    if (fence.owner_gen < observed_bgen) {
         return make_result(StatusCode::StaleGeneration, TerminalOutcome::Pending);
     }
 
@@ -91,6 +91,11 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
         slot_it->second.slot_gen != fence.permit_slot_gen) {
         return make_result(StatusCode::SlotClaimConflict, TerminalOutcome::Pending);
     }
+
+    // Fence checks passed: monotonically install the higher bucket fence BEFORE any
+    // early return so stale owners are immediately fenced even on conflicts or retries.
+    observed_bgen = std::max(observed_bgen, fence.owner_gen);
+    sink_bucket_gen_[fence.bucket_id] = observed_bgen;
 
     if (slot_it->second.in_flight_task.has_value()) {
         return make_result(StatusCode::InFlightConflict, TerminalOutcome::Pending);
@@ -114,13 +119,14 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
         return make_result(StatusCode::PredecessorUnsettled, TerminalOutcome::Pending);
     }
 
-    sink_bucket_gen_[fence.bucket_id] = std::max(cur_bgen, fence.owner_gen);
     slot_it->second.in_flight_task = key;
     sink_active_.insert(key);
+    active_task_bucket_[key] = fence.bucket_id;
+    ++bucket_in_flight_count_[fence.bucket_id];
 
     return SinkArbitrationResult{Status::Ok(),
                                  TerminalOutcome::Pending,
-                                 sink_bucket_gen_[fence.bucket_id],
+                                 observed_bgen,
                                  sink_gc_watermark_,
                                  slot_it->second.slot_gen,
                                  cur_settled};
@@ -144,6 +150,19 @@ SinkArbitrationResult InMemoryLinearizableSink::complete_execute(const TaskRecor
     }
 
     sink_active_.erase(key);
+    if (const auto bucket_it = active_task_bucket_.find(key);
+        bucket_it != active_task_bucket_.end()) {
+        const BucketId active_bucket = bucket_it->second;
+        active_task_bucket_.erase(bucket_it);
+        if (const auto cnt_it = bucket_in_flight_count_.find(active_bucket);
+            cnt_it != bucket_in_flight_count_.end()) {
+            if (cnt_it->second <= 1U) {
+                bucket_in_flight_count_.erase(cnt_it);
+            } else {
+                --cnt_it->second;
+            }
+        }
+    }
     slot_it->second.in_flight_task.reset();
     outcomes_[key] = TerminalOutcome::Executed;
     SeqNo& settled = settled_seq_[task.entity_id];
@@ -188,12 +207,12 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
     const auto settled_it = settled_seq_.find(revoke.entity_id);
     const SeqNo cur_settled = (settled_it == settled_seq_.end()) ? 0ULL : settled_it->second;
     const auto bgen_it = sink_bucket_gen_.find(fence.bucket_id);
-    const EpochGen cur_bgen = (bgen_it == sink_bucket_gen_.end()) ? 0ULL : bgen_it->second;
+    EpochGen observed_bgen = (bgen_it == sink_bucket_gen_.end()) ? 0ULL : bgen_it->second;
     const auto slot_it = slots_.find(fence.permit_slot_id);
     const SlotGen cur_sgen = (slot_it == slots_.end()) ? 0ULL : slot_it->second.slot_gen;
 
     auto make_result = [&](StatusCode code, TerminalOutcome outcome) {
-        return SinkArbitrationResult{Status::Error(code), outcome, cur_bgen,
+        return SinkArbitrationResult{Status::Error(code), outcome, observed_bgen,
                                      sink_gc_watermark_,  cur_sgen, cur_settled};
     };
 
@@ -208,9 +227,14 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
         return make_result(StatusCode::BelowGcWatermark, TerminalOutcome::Pending);
     }
 
-    if (fence.owner_gen < cur_bgen) {
+    if (fence.owner_gen < observed_bgen) {
         return make_result(StatusCode::StaleGeneration, TerminalOutcome::Pending);
     }
+
+    // Fence checks passed: monotonically install the higher bucket fence BEFORE any
+    // early return so stale owners are immediately fenced even on conflicts or retries.
+    observed_bgen = std::max(observed_bgen, fence.owner_gen);
+    sink_bucket_gen_[fence.bucket_id] = observed_bgen;
 
     const EntitySeqKey key{revoke.entity_id, revoke.target_seq};
 
@@ -232,14 +256,13 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
         return make_result(StatusCode::PredecessorUnsettled, TerminalOutcome::Pending);
     }
 
-    sink_bucket_gen_[fence.bucket_id] = std::max(cur_bgen, fence.owner_gen);
     outcomes_[key] = TerminalOutcome::Revoked;
     SeqNo& settled = settled_seq_[revoke.entity_id];
     settled = std::max(settled, revoke.target_seq);
 
     return SinkArbitrationResult{Status::Ok(),
                                  TerminalOutcome::Revoked,
-                                 sink_bucket_gen_[fence.bucket_id],
+                                 observed_bgen,
                                  sink_gc_watermark_,
                                  cur_sgen,
                                  settled};
@@ -250,6 +273,11 @@ Status InMemoryLinearizableSink::advance_gc_watermark(BucketId new_watermark, Ep
         return Status::Error(StatusCode::InvalidArgument);
     }
     std::lock_guard<std::mutex> lock(mutex_);
+    for (const auto& [bucket_id, count] : bucket_in_flight_count_) {
+        if (count > 0U && bucket_id <= new_watermark) {
+            return Status::Error(StatusCode::InFlightConflict);
+        }
+    }
     if (new_watermark > sink_gc_watermark_) {
         sink_gc_watermark_ = new_watermark;
         for (auto it = sink_bucket_gen_.begin(); it != sink_bucket_gen_.end();) {

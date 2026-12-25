@@ -56,6 +56,10 @@ static_assert(make_ballot(0ULL, 1U) != 0ULL);
     return static_cast<NodeId>(ballot & kBallotOwnerMask);
 }
 
+[[nodiscard]] constexpr bool can_advance_ballot(uint64_t current_ballot) noexcept {
+    return ballot_round(current_ballot) < kMaxBallotRound;
+}
+
 [[nodiscard]] constexpr uint64_t next_ballot_above(uint64_t current_ballot,
                                                    NodeId new_owner_node_id) noexcept {
     return make_ballot(ballot_round(current_ballot) + 1ULL, new_owner_node_id);

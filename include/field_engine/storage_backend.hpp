@@ -152,6 +152,8 @@ private:
     SegmentId near_segment_id_{0U};
     SegmentId far_segment_id_{0U};
     std::array<std::size_t, 2U> active_segment_bytes_{0U, 0U};
+    std::array<bool, 2U> active_has_records_{false, false};
+    std::array<bool, 2U> lane_dirty_error_{false, false};
     std::vector<SegmentDescriptor> sealed_segments_{};
     bool has_durable_state_{false};
 };

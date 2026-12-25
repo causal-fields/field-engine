@@ -1,6 +1,8 @@
 #pragma once
 
 #include <cstdint>
+#include <mutex>
+#include <optional>
 #include <span>
 #include <unordered_map>
 #include <vector>
@@ -27,6 +29,7 @@ struct PermitSlotLease {
     SlotGen slot_gen{0};
     NodeId owner_node_id{kInvalidNodeId};
     UtcMs acquired_utc_ms{0};
+    uint64_t lease_id{0};
 };
 
 struct PermitDemand {
@@ -57,6 +60,7 @@ public:
 
     // Release an active local permit slot after sink arbitration returns.
     [[nodiscard]] Status release_slot(SlotId slot_id, SlotGen slot_gen);
+    [[nodiscard]] Status release_slot(const PermitSlotLease& lease);
 
     // Mark a locally received or reclaimed slot as confirmed by SinkInterface::try_claim_slot.
     [[nodiscard]] Status confirm_slot_claim(SlotId slot_id, SlotGen slot_gen);
@@ -73,6 +77,9 @@ public:
 
     // Absorb peer demand ordered by LocalPermitTurn to prevent demand-oscillation livelock.
     [[nodiscard]] Status update_demand(const PermitDemand& demand);
+    [[nodiscard]] std::optional<PermitDemand> peer_demand_for(NodeId peer_id) const;
+    [[nodiscard]] std::optional<NodeId> select_demand_transfer_target() const;
+    [[nodiscard]] Result<PermitFluxRecord> transfer_idle_slot_to_highest_demand();
 
     // Deterministically select the single takeover owner for slot_id from the alive ring.
     [[nodiscard]] static Result<NodeId> select_takeover_owner(
@@ -93,6 +100,7 @@ public:
     [[nodiscard]] std::vector<PermitFluxRecord> snapshot_flux_records() const;
 
     // Conservation invariant check: sum of slots across all owners must equal c_max.
+    [[nodiscard]] uint32_t c_max() const noexcept;
     [[nodiscard]] uint32_t conserved_total() const noexcept;
     [[nodiscard]] uint32_t local_available() const noexcept;
     [[nodiscard]] uint32_t local_in_flight() const noexcept;
@@ -103,13 +111,18 @@ private:
         SlotGen slot_gen{0};
         uint64_t slot_handoff_seq{0};
         NodeId owner_node_id{kInvalidNodeId};
+        NodeId last_from_node_id{kInvalidNodeId};
+        PermitTurn last_flux_turn{0};
         bool in_flight{false};
+        uint64_t active_lease_id{0};
         bool sink_claim_confirmed{false};
         UtcMs acquired_utc_ms{0};
     };
 
+    mutable std::mutex mutex_{};
     PermitFieldConfig config_{};
     PermitTurn local_turn_{0};
+    uint64_t next_lease_id_{1U};
     std::vector<SlotState> slots_{};
     std::unordered_map<NodeId, PermitDemand> peer_demands_{};
 };

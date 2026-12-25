@@ -5,6 +5,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "field_engine/field_slab.hpp"
@@ -145,15 +146,19 @@ public:
 
     [[nodiscard]] std::size_t active_entity_count() const noexcept;
     [[nodiscard]] BucketId bucket_for_utc_ms(UtcMs utc_ms) const noexcept;
+    [[nodiscard]] BucketId confirmed_gc_watermark() const noexcept;
+    void set_confirmed_gc_watermark(BucketId sink_confirmed_gc_watermark) noexcept;
+    [[nodiscard]] std::vector<EntitySeqKey> lookup_task_id(TaskId task_id) const;
 
 private:
     StateFieldConfig config_{};
+    BucketId confirmed_gc_watermark_{0U};
     std::unordered_map<EntityId, EntityCursorRecord> cursors_{};
     std::unordered_map<EntityId, SeqNo> known_seq_{};
     std::unordered_map<BucketId, OwnershipLeaseRecord> bucket_leases_{};
     std::unordered_map<EntitySeqKey, TaskRecord, EntitySeqKeyHash> pending_tasks_{};
     std::unordered_map<EntitySeqKey, RevokeTombstoneRecord, EntitySeqKeyHash> revokes_{};
-    std::unordered_map<TaskId, EntitySeqKey> task_id_index_{};
+    std::unordered_map<TaskId, std::unordered_set<EntitySeqKey, EntitySeqKeyHash>> task_id_index_{};
     std::unordered_map<CoalesceGroupKey, CoalesceWatermarkRecord, CoalesceGroupKeyHash>
         coalesce_watermarks_{};
 };

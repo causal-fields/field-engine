@@ -172,6 +172,8 @@ private:
     std::unordered_map<SlotId, SinkSlotState> slots_{};
     std::unordered_map<EntitySeqKey, TerminalOutcome, EntitySeqKeyHash> outcomes_{};
     std::unordered_set<EntitySeqKey, EntitySeqKeyHash> sink_active_{};
+    std::unordered_map<EntitySeqKey, BucketId, EntitySeqKeyHash> active_task_bucket_{};
+    std::unordered_map<BucketId, std::size_t> bucket_in_flight_count_{};
     std::unordered_map<EntityId, SeqNo> settled_seq_{};
     InFlightHook in_flight_hook_{};
 };

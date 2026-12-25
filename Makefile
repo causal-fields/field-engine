@@ -8,9 +8,16 @@
 #   make clean
 
 CXX ?= clang++
-BUILD_DIR ?= build/make
 SANITIZERS ?= 0
 OPTFLAGS ?= -O2
+
+CXX_TAG := $(subst /,_,$(subst +,p,$(notdir $(firstword $(CXX)))))
+ifeq ($(SANITIZERS),1)
+    MODE_TAG := asan
+else
+    MODE_TAG := release
+endif
+BUILD_DIR ?= build/make-$(CXX_TAG)-$(MODE_TAG)
 
 CXXFLAGS := -std=c++20 $(OPTFLAGS) -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread -Iinclude
 LDFLAGS := -pthread
@@ -51,7 +58,7 @@ test: $(TEST_BIN)
 	$(TEST_BIN)
 
 asan-test:
-	$(MAKE) CXX="$(CXX)" BUILD_DIR="$(BUILD_DIR)-asan" SANITIZERS=1 OPTFLAGS="-O1 -g" test
+	$(MAKE) CXX="$(CXX)" SANITIZERS=1 OPTFLAGS="-O1 -g" test
 
 header-check:
 	@for h in $(HEADERS); do \
@@ -61,4 +68,4 @@ header-check:
 	@echo "All headers passed syntax check with $(CXX)."
 
 clean:
-	rm -rf $(BUILD_DIR) $(BUILD_DIR)-asan
+	rm -rf build/make build/make-*
