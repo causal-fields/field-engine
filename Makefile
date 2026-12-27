@@ -18,6 +18,15 @@ else
     MODE_TAG := release
 endif
 BUILD_ROOT ?= build
+ifeq ($(strip $(BUILD_ROOT)),)
+$(error BUILD_ROOT must not be empty)
+endif
+ifneq ($(words $(BUILD_ROOT)),1)
+$(error BUILD_ROOT must not contain whitespace)
+endif
+ifeq ($(strip $(BUILD_ROOT)),/)
+$(error BUILD_ROOT must not be /)
+endif
 BUILD_DIR ?= $(BUILD_ROOT)/make-$(CXX_TAG)-$(MODE_TAG)
 
 CXXFLAGS := -std=c++20 $(OPTFLAGS) -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread -Iinclude
@@ -69,4 +78,4 @@ header-check:
 	@echo "All headers passed syntax check with $(CXX)."
 
 clean:
-	rm -rf $(BUILD_ROOT)/make $(BUILD_ROOT)/make-*
+	rm -rf -- "$(BUILD_ROOT)/make" "$(BUILD_ROOT)"/make-*

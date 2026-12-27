@@ -2724,8 +2724,9 @@ void test_stage3_round2_regressions() {
         FE_CHECK_EQ(sink0.fence_bucket(0U, make_epoch_gen(1U, 1U)).code, StatusCode::InvalidArgument);
     }
 
-    // StateField::join_slab excludes closed & fully-settled entities from
-    // max_active_entities during recovery replay.
+    // StateField recovery replay (join_slab_for_recovery + finish_recovery_replay) excludes
+    // closed & fully-settled entities from final live max_active_entities, while normal
+    // join_slab strictly bounds resident cursors_.size() <= max_active_entities.
     {
         StateField sf_cap(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/2U});
         FieldSlab replay = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
@@ -2734,7 +2735,11 @@ void test_stage3_round2_regressions() {
         replay.records.emplace_back(TaskRecord{2U, 1U, 21U, 0U, 10U, ChannelKind::Immediate, 0U, {}});
         replay.records.emplace_back(EntityCursorRecord{2U, 1U, true, 1000LL, 6000LL});
         replay.records.emplace_back(TaskRecord{3U, 1U, 31U, 0U, 10U, ChannelKind::Immediate, 0U, {}});
-        FE_CHECK(sf_cap.join_slab(replay).ok());
+        // Normal join_slab rejects 3 resident cursors under cap=2
+        FE_CHECK_EQ(sf_cap.join_slab(replay).code, StatusCode::FragmentBufferFull);
+        // Recovery replay absorbs and passes final live active entity check (1 live <= 2)
+        FE_CHECK(sf_cap.join_slab_for_recovery(replay).ok());
+        FE_CHECK(sf_cap.finish_recovery_replay().ok());
         FE_CHECK_EQ(sf_cap.unsettled_tasks().size(), 1U);
         FE_CHECK_EQ(sf_cap.unsettled_tasks()[0].entity_id, 3U);
     }
@@ -2816,6 +2821,310 @@ void test_stage3_round2_regressions() {
     }
 }
 
+void test_stage3_final_surgical_regressions() {
+    std::array<uint8_t, 32U> hmac_key{};
+    hmac_key.fill(0x5AU);
+
+    // 1. P0: PeerUnsettledBoundReport requires peer_boot_id > 0 && report_seq > 0, and
+    //    rejects stale/replayed reports even after timeout + heartbeat clears bound freshness.
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 100U;
+        cfg.shared_hmac_key = hmac_key;
+        cfg.suspect_timeout_ms = 500LL;
+        cfg.fence_timeout_ms = 1000LL;
+        SyncCoordinator coord(cfg, /*start_as_observer=*/false);
+        FE_CHECK(coord.bootstrap_initial_cluster().ok());
+        FE_CHECK(coord.register_cluster_member(2U).ok());
+
+        StateField local_sf;
+        // Zero boot_id or zero report_seq MUST be ignored completely.
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{0U, 1U, 80U, std::nullopt, 1000LL});
+        FE_CHECK(!coord.compute_contiguous_gc_watermark(local_sf, 80U).has_value());
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{20U, 0U, 80U, std::nullopt, 1010LL});
+        FE_CHECK(!coord.compute_contiguous_gc_watermark(local_sf, 80U).has_value());
+
+        // Valid report {boot=20, seq=1} advances GC.
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{20U, 1U, 80U, std::nullopt, 1020LL});
+        auto wm1 = coord.compute_contiguous_gc_watermark(local_sf, 80U);
+        FE_CHECK(wm1.has_value());
+        FE_CHECK_EQ(*wm1, 80U);
+
+        // Peer times out -> heartbeat clears has_reported_unsettled_bound.
+        coord.evaluate_peer_timeouts(2500LL);
+        coord.record_peer_heartbeat(2U, 2600LL);
+        FE_CHECK(!coord.compute_contiguous_gc_watermark(local_sf, 90U).has_value());
+
+        // Delayed replay of {boot=20, seq=1} or invalid {boot=20, seq=0} MUST NOT re-advance GC.
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{20U, 1U, 90U, std::nullopt, 2610LL});
+        FE_CHECK(!coord.compute_contiguous_gc_watermark(local_sf, 90U).has_value());
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{20U, 0U, 90U, std::nullopt, 2620LL});
+        FE_CHECK(!coord.compute_contiguous_gc_watermark(local_sf, 90U).has_value());
+
+        // Strictly newer seq {boot=20, seq=2} IS accepted.
+        coord.record_peer_unsettled_bound(2U, PeerUnsettledBoundReport{20U, 2U, 90U, std::nullopt, 2630LL});
+        auto wm2 = coord.compute_contiguous_gc_watermark(local_sf, 90U);
+        FE_CHECK(wm2.has_value());
+        FE_CHECK_EQ(*wm2, 90U);
+    }
+
+    // 2. P1: SlabFileBackend::append_slab rolls back the entire slab (not just footer) on
+    //    FSEL seal-footer write failure under real RLIMIT_FSIZE, and checks sealed_path conflict
+    //    before writing.
+    {
+        ScopedTempDir seal_tmp("fe_slab_seal_rollback");
+        FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 100LL);
+        s1.records.emplace_back(
+            TaskRecord{1U, 1U, 1U, 0U, 10U, ChannelKind::Immediate, 0U, std::vector<uint8_t>(64U, 0xA1U)});
+        FieldSlab s2 = make_base_slab(1U, HorizonLane::Near, 2U, 200LL);
+        s2.records.emplace_back(
+            TaskRecord{1U, 2U, 2U, 0U, 11U, ChannelKind::Immediate, 0U, std::vector<uint8_t>(64U, 0xB2U)});
+
+        const auto enc1 = encode_slab(s1);
+        const auto enc2 = encode_slab(s2);
+        FE_CHECK(enc1.ok() && enc2.ok());
+
+        SlabFileBackendConfig cfg{};
+        cfg.data_dir = seal_tmp.str();
+        cfg.segment_target_bytes = enc1.value.size() + enc2.value.size();
+        cfg.use_full_fsync = false;
+
+        const std::filesystem::path active_path = seal_tmp.path() / "near_0000000000000001.active";
+        const std::filesystem::path sealed_path = seal_tmp.path() / "near_0000000000000001.slab";
+        {
+            SlabFileBackend disk(cfg);
+            FE_CHECK(disk.append_slab(s1).ok());
+            FE_CHECK(disk.flush_and_sync().ok());
+            FE_CHECK_EQ(std::filesystem::file_size(active_path), enc1.value.size());
+
+            struct rlimit old_rl{};
+            FE_CHECK(::getrlimit(RLIMIT_FSIZE, &old_rl) == 0);
+            auto* old_sig = std::signal(SIGXFSZ, SIG_IGN);
+
+            // Allow full s2 slab write, but fail mid-way through the 32-byte FSEL seal footer.
+            struct rlimit small_rl = old_rl;
+            small_rl.rlim_cur = static_cast<rlim_t>(enc1.value.size() + enc2.value.size() + 12U);
+            FE_CHECK(::setrlimit(RLIMIT_FSIZE, &small_rl) == 0);
+
+            const Status st_fail = disk.append_slab(s2);
+
+            FE_CHECK(::setrlimit(RLIMIT_FSIZE, &old_rl) == 0);
+            std::signal(SIGXFSZ, old_sig);
+
+            FE_CHECK_EQ(st_fail.code, StatusCode::IoError);
+            FE_CHECK(!std::filesystem::exists(sealed_path));
+            // Entire s2 slab + partial footer MUST be rolled back to pre_write_bytes!
+            FE_CHECK_EQ(std::filesystem::file_size(active_path), enc1.value.size());
+
+            // Crash recovery right after failed seal MUST see ONLY s1 (never failed s2).
+            {
+                SlabFileBackend rec_mid(cfg);
+                std::vector<SlabSeq> seqs;
+                auto rep = rec_mid.recover([&](const FieldSlab& s) {
+                    seqs.push_back(s.header.slab_seq);
+                    return Status::Ok();
+                });
+                FE_CHECK(rep.ok());
+                FE_CHECK_EQ(rep.value.torn_tail_bytes_truncated, 0U);
+                FE_CHECK_EQ(seqs.size(), 1U);
+                FE_CHECK_EQ(seqs[0], 1U);
+            }
+
+            // Retry s2 on the same backend instance now seals cleanly with exact 2-slab footer
+            // (verifying rollback restored bytes, slab count, and file offset).
+            FE_CHECK(disk.append_slab(s2).ok());
+            FE_CHECK(std::filesystem::exists(sealed_path));
+            FE_CHECK_EQ(std::filesystem::file_size(sealed_path),
+                        enc1.value.size() + enc2.value.size() + 32U);
+        }
+        // Final recovery of sealed segment succeeds with both slabs intact.
+        {
+            SlabFileBackend disk(cfg);
+            std::vector<SlabSeq> seqs;
+            auto rep = disk.recover([&](const FieldSlab& s) {
+                seqs.push_back(s.header.slab_seq);
+                return Status::Ok();
+            });
+            FE_CHECK(rep.ok());
+            FE_CHECK_EQ(seqs.size(), 2U);
+            FE_CHECK_EQ(seqs[0], 1U);
+            FE_CHECK_EQ(seqs[1], 2U);
+        }
+    }
+
+    // 3. P1: PermitField::transfer_slot rejects fenced peers + absorb_flux_batch atomicity.
+    {
+        PermitField pf(PermitFieldConfig{1U, 4U, 60000LL, {1U, 2U, 3U}});
+        FE_CHECK(pf.confirm_slot_claim(0U, make_slot_gen(0ULL, 1U)).ok());
+        const std::array<NodeId, 2> alive_nodes{1U, 3U};
+        (void)pf.fence_failed_node(2U, alive_nodes, 1000LL);
+
+        const auto tx_fenced = pf.transfer_slot(0U, 2U);
+        FE_CHECK_EQ(tx_fenced.status.code, StatusCode::StaleGeneration);
+        // Slot 0 remains owned by node 1
+        auto acq = pf.try_acquire_slot(1000LL);
+        FE_CHECK(acq.ok());
+        FE_CHECK_EQ(acq.value.slot_id, 0U);
+        FE_CHECK(pf.release_slot(acq.value).ok());
+
+        // Transfer to non-fenced peer 3 still works
+        const auto tx_ok = pf.transfer_slot(0U, 3U);
+        FE_CHECK(tx_ok.ok());
+
+        // Clearing fenced status after confirmed rejoin allows transfer again
+        pf.clear_fenced_peer(2U);
+        const auto tx_rejoined = pf.transfer_slot(3U, 2U);
+        FE_CHECK(tx_rejoined.ok());
+
+        // Direct absorb_flux_batch atomicity: one bad entry aborts the whole batch
+        const auto before_snap = pf.snapshot_flux_records();
+        PermitFluxRecord valid_flux{1U, 3U, 1U, next_ballot_above(before_snap[1].slot_gen, 3U), 1U, 1U};
+        PermitFluxRecord bad_flux{1U, 3U, 99U, next_ballot_above(0U, 3U), 1U, 2U};  // invalid slot_id
+        std::vector<PermitFluxRecord> mixed_batch{valid_flux, bad_flux};
+        FE_CHECK_EQ(pf.absorb_flux_batch(mixed_batch).code, StatusCode::InvalidArgument);
+        const auto after_snap = pf.snapshot_flux_records();
+        FE_CHECK_EQ(after_snap[1].to_node_id, before_snap[1].to_node_id);
+        FE_CHECK_EQ(after_snap[1].slot_gen, before_snap[1].slot_gen);
+    }
+
+    // 4. P1: SyncCoordinator::build_fence_handoff skips bucket_id == 0 even when gc_floor == 0.
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 10U;
+        cfg.shared_hmac_key = hmac_key;
+        SyncCoordinator coord(cfg, /*start_as_observer=*/false);
+        FE_CHECK(coord.bootstrap_initial_cluster().ok());
+        StateField sf;
+        FieldSlab carrier = make_base_slab(2U, HorizonLane::Near, 1U, 1000LL);
+        carrier.records.emplace_back(OwnershipLeaseRecord{0U, kInvalidNodeId, 0U, {{1U, 5U}}});
+        carrier.records.emplace_back(OwnershipLeaseRecord{42U, 2U, make_epoch_gen(1U, 2U), {{1U, 5U}}});
+        FE_CHECK(sf.join_slab(carrier).ok());
+        FE_CHECK(coord.absorb_slab_leases(carrier).ok());
+
+        const auto handoffs = coord.build_fence_handoff(2U, {0U, 42U}, sf);
+        FE_CHECK_EQ(handoffs.size(), 1U);
+        FE_CHECK_EQ(handoffs[0].bucket_id, 42U);
+        FE_CHECK_EQ(handoffs[0].owner_node_id, 1U);
+    }
+
+    // 5. P1: due_bucket-first non_permanent_precedes guarantees P_W(x join y) == P_W(x) join P_W(y)
+    //    across GC watermark W for competing same-(entity_id, seq) tasks in different buckets.
+    {
+        FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        s1.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 5U, {0x01U}});
+        FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+        s2.records.emplace_back(TaskRecord{1U, 1U, 102U, 7U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+
+        // Path A: sequential absorption under gc_watermark = 50
+        StateField sf_seq;
+        sf_seq.set_confirmed_gc_watermark(50U);
+        FE_CHECK(sf_seq.join_slab(s1).ok());
+        FE_CHECK(sf_seq.join_slab(s2).ok());
+
+        // Path B: pre-merge via join_slabs(s1, s2), then absorb under gc_watermark = 50
+        auto merged = join_slabs(s1, s2);
+        FE_CHECK(merged.ok());
+        StateField sf_pre;
+        sf_pre.set_confirmed_gc_watermark(50U);
+        FE_CHECK(sf_pre.join_slab(merged.value).ok());
+
+        auto snap_a = sf_seq.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+        auto snap_b = sf_pre.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+        FE_CHECK(snap_a.ok() && snap_b.ok());
+        auto enc_a = encode_slab(snap_a.value);
+        auto enc_b = encode_slab(snap_b.value);
+        FE_CHECK(enc_a.ok() && enc_b.ok());
+        FE_CHECK(enc_a.value == enc_b.value);
+        // Surviving bucket-60 record MUST be superseded by watermark v5 (not lost)
+        FE_CHECK(sf_seq.unsettled_tasks().empty());
+        FE_CHECK_EQ(sf_seq.unsettled_revokes().size(), 1U);
+        FE_CHECK_EQ(sf_seq.unsettled_revokes()[0].reason, RevokeReason::SupersededByCoalesce);
+        FE_CHECK_EQ(sf_seq.unsettled_revokes()[0].target_due_bucket, 60U);
+    }
+
+    // 6. P1: restore_recovered_state guards causal predecessor continuity across GC floor
+    //    and supports authoritative cursor synchronization.
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 50U;
+        cfg.shared_hmac_key = hmac_key;
+        SyncCoordinator coord(cfg, /*start_as_observer=*/true);
+
+        StateField sf;
+        FE_CHECK(sf.submit_task(TaskRecord{1U, 1U, 11U, 0U, 20U, ChannelKind::Delayed, 0U, {}}, 1000LL).ok());
+        FE_CHECK(sf.submit_task(TaskRecord{1U, 2U, 12U, 0U, 60U, ChannelKind::Delayed, 0U, {}}, 1001LL).ok());
+
+        // Pruning bucket 20 while settled_seq == 0 would deadlock seq=2 -> MUST reject without mutation.
+        FE_CHECK_EQ(coord.restore_recovered_state(sf, 30U).code, StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(coord.role_state(), NodeRoleState::ColdStartObserver);
+        FE_CHECK_EQ(sf.unsettled_tasks().size(), 2U);
+
+        // Supplying authoritative cursor settled_seq=1 unblocks safe restore.
+        const std::array<EntityCursorRecord, 1> auth_cursors{
+            EntityCursorRecord{1U, 1U, false, 0LL, 0LL}};
+        FE_CHECK(coord.restore_recovered_state(sf, 30U, auth_cursors).ok());
+        FE_CHECK_EQ(coord.role_state(), NodeRoleState::ActiveParticipant);
+        FE_CHECK_EQ(sf.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(sf.unsettled_tasks()[0].seq, 2U);
+        FE_CHECK(sf.can_settle_execution(1U, 2U));
+
+        // Middle-hole case: seq=1 (b60), seq=2 (b20), seq=3 (b60) with settled=0 also rejected.
+        SyncCoordinator coord_hole(cfg, /*start_as_observer=*/true);
+        StateField sf_hole;
+        FE_CHECK(sf_hole.submit_task(TaskRecord{2U, 1U, 21U, 0U, 60U, ChannelKind::Delayed, 0U, {}}, 1000LL).ok());
+        FE_CHECK(sf_hole.submit_task(TaskRecord{2U, 2U, 22U, 0U, 20U, ChannelKind::Delayed, 0U, {}}, 1001LL).ok());
+        FE_CHECK(sf_hole.submit_task(TaskRecord{2U, 3U, 23U, 0U, 60U, ChannelKind::Delayed, 0U, {}}, 1002LL).ok());
+        FE_CHECK_EQ(coord_hole.restore_recovered_state(sf_hole, 30U).code, StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(sf_hole.unsettled_tasks().size(), 3U);
+    }
+
+    // 7. P1: Strict resident max_active_entities on normal writes + multi-slab cross-lane
+    //    out-of-order recovery via join_slab_for_recovery + finish_recovery_replay.
+    {
+        // Normal live write path: closed & settled entity still inside TTL grace period counts
+        // toward resident max_active_entities until retired by prune_settled_buckets.
+        StateField live_sf(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/1U});
+        FE_CHECK(live_sf.submit_task(TaskRecord{1U, 1U, 11U, 0U, 10U, ChannelKind::Immediate, 0U, {}}, 1000LL).ok());
+        FE_CHECK(live_sf.record_settlement(1U, 1U, 1001LL).ok());
+        FE_CHECK(live_sf.close_entity(1U, 1002LL).ok());
+        FE_CHECK_EQ(live_sf.active_entity_count(), 1U);
+        FE_CHECK_EQ(
+            live_sf.submit_task(TaskRecord{2U, 1U, 21U, 0U, 10U, ChannelKind::Immediate, 0U, {}}, 1003LL)
+                .code,
+            StatusCode::FragmentBufferFull);
+        // After retirement TTL elapses, prune frees the slot and entity 2 succeeds.
+        FE_CHECK(live_sf.prune_settled_buckets(10U, 7000LL) > 0U);
+        FE_CHECK_EQ(live_sf.active_entity_count(), 0U);
+        FE_CHECK(live_sf.submit_task(TaskRecord{2U, 1U, 21U, 0U, 20U, ChannelKind::Immediate, 0U, {}}, 7001LL).ok());
+
+        // Cross-lane out-of-order recovery (Near task for entity 2 before Far task+close for entity 1)
+        FieldSlab near_slab = make_base_slab(1U, HorizonLane::Near, 2U, 2000LL);
+        near_slab.records.emplace_back(TaskRecord{2U, 1U, 21U, 0U, 20U, ChannelKind::Immediate, 0U, {}});
+        FieldSlab far_slab = make_base_slab(1U, HorizonLane::Far, 1U, 1000LL);
+        far_slab.records.emplace_back(TaskRecord{1U, 1U, 11U, 0U, 50U, ChannelKind::Delayed, 0U, {}});
+        far_slab.records.emplace_back(EntityCursorRecord{1U, 1U, true, 1500LL, 6500LL});
+
+        StateField rec_sf(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/1U});
+        FE_CHECK(rec_sf.join_slab_for_recovery(near_slab).ok());
+        FE_CHECK(rec_sf.join_slab_for_recovery(far_slab).ok());
+        FE_CHECK(rec_sf.finish_recovery_replay(7000LL).ok());
+        FE_CHECK_EQ(rec_sf.active_entity_count(), 1U);
+        FE_CHECK_EQ(rec_sf.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(rec_sf.unsettled_tasks()[0].entity_id, 2U);
+
+        // If 2 live unclosed entities remain after replay, finish_recovery_replay rejects.
+        StateField over_sf(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/1U});
+        FieldSlab s_e1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        s_e1.records.emplace_back(TaskRecord{1U, 1U, 11U, 0U, 10U, ChannelKind::Immediate, 0U, {}});
+        FE_CHECK(over_sf.join_slab_for_recovery(s_e1).ok());
+        FE_CHECK(over_sf.join_slab_for_recovery(near_slab).ok());
+        FE_CHECK_EQ(over_sf.finish_recovery_replay(7000LL).code, StatusCode::FragmentBufferFull);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -2841,6 +3150,8 @@ int main() {
              test_end_to_end_three_node_failover_and_cold_restart);
     run_test("Group 8: Stage 3 Round 2 hard-fix regressions (boot_id, FSEL, atomicity, RAII, v2)",
              test_stage3_round2_regressions);
+    run_test("Group 9: Stage 3 final surgical regressions (P0 bound replay, seal rollback, P_W, continuity)",
+             test_stage3_final_surgical_regressions);
 
     std::cout << "\nSummary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";
     return g_tests_failed == 0 ? 0 : 1;

@@ -254,14 +254,19 @@ public:
     // (when start_as_observer == false after replaying all disk slabs into StateField and
     // PermitField). Syncs bucket_leases_ from state.all_bucket_leases(), updates
     // local_epoch_gen_ monotonically from recovered leases/local node ownership (preventing
-    // empty leases or sender_epoch_gen == 0 after disk crash recovery), restores
-    // confirmed_gc_watermark_ = max(confirmed_gc_watermark_, sink_confirmed_gc_watermark),
-    // and enforces the confirmed GC watermark floor on StateField.
-    [[nodiscard]] Status restore_recovered_state(StateField& state,
-                                                 BucketId sink_confirmed_gc_watermark);
-    [[nodiscard]] Status restore_recovered_state(StateField& state,
-                                                 const PermitField& permits,
-                                                 BucketId sink_confirmed_gc_watermark);
+    // empty leases or sender_epoch_gen == 0 after disk crash recovery), optionally absorbs
+    // authoritative_cursors before enforcing confirmed_gc_watermark_, and rejects with
+    // ObserverColdStart (without mutating state or role_state_) if GC pruning would sever
+    // any surviving entity's causal predecessor chain.
+    [[nodiscard]] Status restore_recovered_state(
+        StateField& state,
+        BucketId sink_confirmed_gc_watermark,
+        std::span<const EntityCursorRecord> authoritative_cursors = {});
+    [[nodiscard]] Status restore_recovered_state(
+        StateField& state,
+        const PermitField& permits,
+        BucketId sink_confirmed_gc_watermark,
+        std::span<const EntityCursorRecord> authoritative_cursors = {});
 
     // Register a known cluster member so GC cannot advance until it reports or is Fenced.
     [[nodiscard]] Status register_cluster_member(NodeId peer_id);
@@ -350,6 +355,12 @@ private:
         std::optional<BucketId> peer_sealed_bucket{};
         std::optional<BucketId> min_unsettled_bucket{};
     };
+
+    [[nodiscard]] Status restore_recovered_state_impl(
+        StateField& state,
+        const PermitField* permits,
+        BucketId sink_confirmed_gc_watermark,
+        std::span<const EntityCursorRecord> authoritative_cursors);
 
     SyncProtocolConfig config_{};
     NodeRoleState role_state_{NodeRoleState::ColdStartObserver};

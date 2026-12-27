@@ -39,7 +39,7 @@ struct StateFieldConfig {
 // bucket ownership leases, and O(|E_active|) bounded entity cursors.
 //
 // Primary indexing: (EntityId, SeqNo) with TaskId as secondary index.
-// Same-(EntityId, SeqNo) ties break deterministically by (coalesce_version, task_id) max.
+// Same-(EntityId, SeqNo) ties break deterministically by (due_bucket, coalesce_version, task_id) max.
 //
 // Associative hot-key coalescing invariants:
 //   - Absorbing a TaskRecord with coalescing_key != 0 projects/updates the corresponding
@@ -65,6 +65,14 @@ public:
     // - OwnershipLeaseRecord merges known_seq_vector component-wise via max()
     //   UNCONDITIONALLY across ALL generations while ownership takes max(epoch_gen).
     [[nodiscard]] Status join_slab(const FieldSlab& slab);
+
+    // Crash-recovery slab replay: absorbs slabs across lanes/segments in arbitrary order
+    // while deferring max_active_entities capacity validation until finish_recovery_replay().
+    [[nodiscard]] Status join_slab_for_recovery(const FieldSlab& slab);
+
+    // Finalize crash-recovery replay: optionally retires expired closed cursors when
+    // now_utc_ms > 0 and verifies final live (non-retirable) active entities <= max_active_entities.
+    [[nodiscard]] Status finish_recovery_replay(UtcMs now_utc_ms = 0LL);
 
     // Submit a task into the state field (validates seq >= 1 and applies
     // associative hot-key coalescing by (entity_id, coalescing_key)).
@@ -155,6 +163,8 @@ public:
     [[nodiscard]] std::vector<EntitySeqKey> lookup_task_id(TaskId task_id) const;
 
 private:
+    [[nodiscard]] Status join_slab_impl(const FieldSlab& slab, bool defer_capacity_check);
+
     StateFieldConfig config_{};
     BucketId confirmed_gc_watermark_{0U};
     std::unordered_map<EntityId, EntityCursorRecord> cursors_{};

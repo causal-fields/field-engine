@@ -547,89 +547,71 @@ Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnaps
     return Status::Ok();
 }
 
-Status SyncCoordinator::restore_recovered_state(StateField& state,
-                                                BucketId sink_confirmed_gc_watermark) {
+Status SyncCoordinator::restore_recovered_state(
+    StateField& state,
+    BucketId sink_confirmed_gc_watermark,
+    std::span<const EntityCursorRecord> authoritative_cursors) {
+    return restore_recovered_state_impl(state, nullptr, sink_confirmed_gc_watermark,
+                                        authoritative_cursors);
+}
+
+Status SyncCoordinator::restore_recovered_state(
+    StateField& state,
+    const PermitField& permits,
+    BucketId sink_confirmed_gc_watermark,
+    std::span<const EntityCursorRecord> authoritative_cursors) {
+    return restore_recovered_state_impl(state, &permits, sink_confirmed_gc_watermark,
+                                        authoritative_cursors);
+}
+
+Status SyncCoordinator::restore_recovered_state_impl(
+    StateField& state,
+    const PermitField* permits,
+    BucketId sink_confirmed_gc_watermark,
+    std::span<const EntityCursorRecord> authoritative_cursors) {
     if (!is_valid_ballot_node_id(config_.local_node_id)) {
         return Status::Error(StatusCode::InvalidArgument);
     }
 
-    const auto leases = state.all_bucket_leases();
-    const bool has_state =
-        !leases.empty() || !state.unsettled_tasks().empty() ||
-        !state.unsettled_revokes().empty() || !state.active_cursors().empty() ||
-        !state.active_coalesce_watermarks().empty() || !state.known_seq_vector().empty();
-    if (!has_state) {
-        return Status::Error(StatusCode::ObserverColdStart);
-    }
-
-    for (const auto& lease : leases) {
-        if (!validate_lease_record(lease)) {
-            return Status::Error(StatusCode::InvalidArgument);
+    StateField staged_state = state;
+    if (!authoritative_cursors.empty()) {
+        FieldSlab cursor_slab{};
+        cursor_slab.header.origin_node_id = config_.local_node_id;
+        cursor_slab.header.lane_id = static_cast<uint8_t>(HorizonLane::Near);
+        cursor_slab.header.slab_seq = 1U;
+        cursor_slab.header.created_utc_ms = 0LL;
+        cursor_slab.records.reserve(authoritative_cursors.size());
+        for (const auto& cursor : authoritative_cursors) {
+            cursor_slab.records.emplace_back(cursor);
+        }
+        if (const Status st = staged_state.join_slab_for_recovery(cursor_slab); !st.ok()) {
+            return st;
         }
     }
 
-    confirmed_gc_watermark_ = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
-    if (confirmed_gc_watermark_ > 0ULL) {
-        state.enforce_gc_watermark(confirmed_gc_watermark_);
-        for (auto it = bucket_leases_.begin(); it != bucket_leases_.end();) {
-            if (it->first <= confirmed_gc_watermark_) {
-                it = bucket_leases_.erase(it);
-            } else {
-                ++it;
+    const auto leases = staged_state.all_bucket_leases();
+    std::vector<PermitFluxRecord> fluxes;
+    bool has_permit_state = false;
+    if (permits != nullptr) {
+        fluxes = permits->snapshot_flux_records();
+        for (const auto& flux : fluxes) {
+            if (ballot_round(flux.slot_gen) > 0ULL ||
+                flux.slot_handoff_seq > 0ULL ||
+                flux.local_permit_turn > 0ULL) {
+                has_permit_state = true;
+                break;
             }
         }
     }
 
-    for (const auto& lease : leases) {
-        if (lease.owner_node_id == kInvalidNodeId) {
-            continue;
-        }
-        if (confirmed_gc_watermark_ > 0ULL && lease.bucket_id <= confirmed_gc_watermark_) {
-            continue;
-        }
-        auto [it, inserted] =
-            bucket_leases_.emplace(lease.bucket_id, merge_lease_records(lease, lease));
-        if (!inserted) {
-            it->second = merge_lease_records(it->second, lease);
-        }
-        if (it->second.owner_node_id != config_.local_node_id &&
-            is_valid_ballot_node_id(it->second.owner_node_id)) {
-            cluster_members_.insert(it->second.owner_node_id);
-            (void)peers_[it->second.owner_node_id];
-        }
-        if (it->second.owner_node_id == config_.local_node_id) {
-            local_epoch_gen_ = std::max(local_epoch_gen_, it->second.epoch_gen);
-        }
-    }
-
-    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(0ULL, config_.local_node_id));
-    role_state_ = NodeRoleState::ActiveParticipant;
-    return Status::Ok();
-}
-
-Status SyncCoordinator::restore_recovered_state(StateField& state,
-                                                const PermitField& permits,
-                                                BucketId sink_confirmed_gc_watermark) {
-    if (!is_valid_ballot_node_id(config_.local_node_id)) {
-        return Status::Error(StatusCode::InvalidArgument);
-    }
-
-    const auto leases = state.all_bucket_leases();
-    const auto fluxes = permits.snapshot_flux_records();
-    bool has_permit_state = false;
-    for (const auto& flux : fluxes) {
-        if (ballot_round(flux.slot_gen) > 0ULL ||
-            flux.slot_handoff_seq > 0ULL ||
-            flux.local_permit_turn > 0ULL) {
-            has_permit_state = true;
-            break;
-        }
-    }
-
+    const auto unsettled_tasks = staged_state.unsettled_tasks();
+    const auto unsettled_revokes = staged_state.unsettled_revokes();
+    const auto active_cursors = staged_state.active_cursors();
     const bool has_state =
-        has_permit_state || !leases.empty() || !state.unsettled_tasks().empty() ||
-        !state.unsettled_revokes().empty() || !state.active_cursors().empty() ||
-        !state.active_coalesce_watermarks().empty() || !state.known_seq_vector().empty();
+        has_permit_state || !leases.empty() || !unsettled_tasks.empty() ||
+        !unsettled_revokes.empty() || !active_cursors.empty() ||
+        !staged_state.active_coalesce_watermarks().empty() ||
+        !staged_state.known_seq_vector().empty();
     if (!has_state) {
         return Status::Error(StatusCode::ObserverColdStart);
     }
@@ -640,9 +622,76 @@ Status SyncCoordinator::restore_recovered_state(StateField& state,
         }
     }
 
-    confirmed_gc_watermark_ = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
+    const BucketId next_gc_wm = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
+    if (next_gc_wm > 0ULL) {
+        // Verify causal predecessor continuity before GC pruning can discard records <= next_gc_wm.
+        // Never fabricate settled_seq from bucket watermarks: if pruning would leave any surviving
+        // task/revoke (> next_gc_wm) missing a lower unsettled predecessor, require Observer bootstrap
+        // or authoritative cursor sync.
+        std::unordered_map<EntityId, SeqNo> settled_by_entity;
+        settled_by_entity.reserve(active_cursors.size());
+        for (const auto& cursor : active_cursors) {
+            auto [it, ins] = settled_by_entity.emplace(cursor.entity_id, cursor.settled_seq);
+            if (!ins && cursor.settled_seq > it->second) {
+                it->second = cursor.settled_seq;
+            }
+        }
+
+        struct SurvivingSeqBounds {
+            SeqNo min_seq{std::numeric_limits<SeqNo>::max()};
+            SeqNo max_seq{0ULL};
+        };
+        std::unordered_map<EntityId, SurvivingSeqBounds> surviving_by_entity;
+        std::unordered_map<EntityId, std::vector<SeqNo>> pruned_unsettled_by_entity;
+
+        auto inspect_record = [&](EntityId eid, SeqNo seq, BucketId bucket) {
+            const auto sit = settled_by_entity.find(eid);
+            const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
+            if (seq <= settled) {
+                return;
+            }
+            if (bucket > next_gc_wm) {
+                auto& bounds = surviving_by_entity[eid];
+                if (seq < bounds.min_seq) {
+                    bounds.min_seq = seq;
+                }
+                if (seq > bounds.max_seq) {
+                    bounds.max_seq = seq;
+                }
+            } else {
+                pruned_unsettled_by_entity[eid].push_back(seq);
+            }
+        };
+
+        for (const auto& task : unsettled_tasks) {
+            inspect_record(task.entity_id, task.seq, task.due_bucket);
+        }
+        for (const auto& revoke : unsettled_revokes) {
+            inspect_record(revoke.entity_id, revoke.target_seq, revoke.target_due_bucket);
+        }
+
+        for (const auto& [eid, bounds] : surviving_by_entity) {
+            const auto sit = settled_by_entity.find(eid);
+            const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
+            if (bounds.min_seq > settled + 1ULL) {
+                return Status::Error(StatusCode::ObserverColdStart);
+            }
+            if (const auto pit = pruned_unsettled_by_entity.find(eid);
+                pit != pruned_unsettled_by_entity.end()) {
+                for (SeqNo pruned_seq : pit->second) {
+                    if (pruned_seq < bounds.max_seq) {
+                        return Status::Error(StatusCode::ObserverColdStart);
+                    }
+                }
+            }
+        }
+
+        staged_state.enforce_gc_watermark(next_gc_wm);
+    }
+
+    state = std::move(staged_state);
+    confirmed_gc_watermark_ = next_gc_wm;
     if (confirmed_gc_watermark_ > 0ULL) {
-        state.enforce_gc_watermark(confirmed_gc_watermark_);
         for (auto it = bucket_leases_.begin(); it != bucket_leases_.end();) {
             if (it->first <= confirmed_gc_watermark_) {
                 it = bucket_leases_.erase(it);
@@ -977,7 +1026,7 @@ std::vector<OwnershipLeaseRecord> SyncCoordinator::build_fence_handoff(
     const BucketId gc_floor = std::max(confirmed_gc_watermark_, state.confirmed_gc_watermark());
     handoffs.reserve(affected_buckets.size());
     for (BucketId bucket_id : affected_buckets) {
-        if (gc_floor > 0ULL && bucket_id <= gc_floor) {
+        if (bucket_id == 0ULL || (gc_floor > 0ULL && bucket_id <= gc_floor)) {
             continue;
         }
         std::optional<OwnershipLeaseRecord> current;
@@ -1066,7 +1115,8 @@ void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
 
 void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
                                                   const PeerUnsettledBoundReport& report) {
-    if (!is_valid_ballot_node_id(peer_id) || peer_id == config_.local_node_id) {
+    if (!is_valid_ballot_node_id(peer_id) || peer_id == config_.local_node_id ||
+        report.peer_boot_id == 0ULL || report.report_seq == 0ULL) {
         return;
     }
     cluster_members_.insert(peer_id);
@@ -1075,7 +1125,7 @@ void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
         std::max(peer.replay_window.peer_boot_id, peer.bound_boot_id);
 
     if (peer.health == PeerHealthState::Fenced) {
-        if (report.peer_boot_id == 0ULL || report.peer_boot_id <= known_boot_id) {
+        if (report.peer_boot_id <= known_boot_id) {
             return;
         }
         peer.health = PeerHealthState::Alive;
@@ -1083,7 +1133,7 @@ void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
         peer.replay_window.peer_boot_id = report.peer_boot_id;
         peer.bound_boot_id = report.peer_boot_id;
         peer.bound_report_seq = report.report_seq;
-    } else if (report.peer_boot_id != 0ULL) {
+    } else {
         if (report.peer_boot_id < known_boot_id) {
             return;
         }
@@ -1094,32 +1144,14 @@ void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
             peer.bound_report_seq = report.report_seq;
             peer.health = PeerHealthState::Alive;
         } else {
-            if (peer.has_reported_unsettled_bound &&
-                report.report_seq <= peer.bound_report_seq) {
-                return;
-            }
-            if (!peer.has_reported_unsettled_bound &&
-                peer.bound_report_seq > 0ULL &&
-                report.report_seq <= peer.bound_report_seq) {
+            const uint64_t last_seq_in_boot =
+                (peer.bound_boot_id == known_boot_id) ? peer.bound_report_seq : 0ULL;
+            if (report.report_seq <= last_seq_in_boot) {
                 return;
             }
             peer.bound_boot_id = known_boot_id;
             peer.replay_window.peer_boot_id =
                 std::max(peer.replay_window.peer_boot_id, known_boot_id);
-            peer.bound_report_seq = report.report_seq;
-        }
-    } else {
-        if (known_boot_id > 0ULL) {
-            return;
-        }
-        if (peer.has_reported_unsettled_bound &&
-            report.observed_utc_ms < peer.bound_observed_utc_ms) {
-            return;
-        }
-        if (report.report_seq != 0ULL && report.report_seq <= peer.bound_report_seq) {
-            return;
-        }
-        if (report.report_seq != 0ULL) {
             peer.bound_report_seq = report.report_seq;
         }
     }

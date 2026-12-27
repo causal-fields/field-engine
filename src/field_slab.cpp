@@ -218,12 +218,21 @@ struct NonPermanentEntry {
 };
 
 // Strict total order over non-permanent entries:
-//   (cv, tid, due, ck, is_superseded ? 1 : 0, channel, payload)
-// Because is_superseded follows (cv, tid, due, ck), the inflationary closure Phi_WM
+//   (due, cv, tid, ck, is_superseded ? 1 : 0, channel, payload)
+// Placing due_bucket first guarantees bucket watermark projection P_W commutes with
+// join_slabs: P_W(x join y) == P_W(x) join P_W(y) for every GC watermark W.
+// Because is_superseded follows (due, cv, tid, ck), the inflationary closure Phi_WM
 // (which maps a superseded TaskRecord to SupersededByCoalesce with the same
-// (cv, tid, due, ck)) is strictly monotone and idempotent with respect to max().
+// (due, cv, tid, ck)) remains strictly monotone and idempotent with respect to max().
 bool non_permanent_precedes(const NonPermanentEntry& lhs,
                             const NonPermanentEntry& rhs) noexcept {
+    const BucketId l_due =
+        lhs.is_superseded ? lhs.superseded.target_due_bucket : lhs.task.due_bucket;
+    const BucketId r_due =
+        rhs.is_superseded ? rhs.superseded.target_due_bucket : rhs.task.due_bucket;
+    if (l_due != r_due) {
+        return l_due < r_due;
+    }
     const uint64_t l_cv =
         lhs.is_superseded ? lhs.superseded.superseded_coalesce_version : lhs.task.coalesce_version;
     const uint64_t r_cv =
@@ -235,13 +244,6 @@ bool non_permanent_precedes(const NonPermanentEntry& lhs,
     const TaskId r_tid = rhs.is_superseded ? rhs.superseded.target_task_id : rhs.task.task_id;
     if (l_tid != r_tid) {
         return l_tid < r_tid;
-    }
-    const BucketId l_due =
-        lhs.is_superseded ? lhs.superseded.target_due_bucket : lhs.task.due_bucket;
-    const BucketId r_due =
-        rhs.is_superseded ? rhs.superseded.target_due_bucket : rhs.task.due_bucket;
-    if (l_due != r_due) {
-        return l_due < r_due;
     }
     const CoalescingKey l_ck =
         lhs.is_superseded ? lhs.superseded.superseded_coalescing_key : lhs.task.coalescing_key;

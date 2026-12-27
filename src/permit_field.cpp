@@ -110,6 +110,9 @@ Result<PermitFluxRecord> PermitField::transfer_slot(SlotId slot_id, NodeId targe
         slot_id >= slots_.size()) {
         return {{}, Status::Error(StatusCode::InvalidArgument)};
     }
+    if (fenced_peers_.find(target_node_id) != fenced_peers_.end()) {
+        return {{}, Status::Error(StatusCode::StaleGeneration)};
+    }
     SlotState& slot = slots_[slot_id];
     if (slot.owner_node_id != config_.local_node_id) {
         return {{}, Status::Error(StatusCode::SlotClaimConflict)};

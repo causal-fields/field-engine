@@ -63,7 +63,7 @@ static_assert(offsetof(FieldSlabHeader, created_utc_ms) == 56U);
 
 // Native causal / delayed-bucket / UTC-periodic task intent.
 // Indexed primarily by (entity_id, seq); ties broken deterministically by
-// lexicographic max of (coalesce_version, task_id).
+// lexicographic max of (due_bucket, coalesce_version, task_id).
 struct TaskRecord {
     EntityId entity_id{0};
     SeqNo seq{0};

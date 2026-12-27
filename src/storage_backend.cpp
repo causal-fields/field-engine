@@ -627,15 +627,40 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
     }
 
     const std::size_t pre_write_bytes = active_segment_bytes_[idx];
-    if (const Status wr_st = write_all_fd(active_fd, encoded.value); !wr_st.ok()) {
-        // Roll back any partial bytes written so no mid-segment corruption can form
-        // on subsequent appends. If rollback fails, taint the lane until recover().
+    const std::size_t pre_slab_count = active_slab_counts_[idx];
+    const bool pre_has_records = active_has_records_[idx];
+    const bool will_seal =
+        config_.segment_target_bytes > 0U &&
+        (pre_write_bytes >= config_.segment_target_bytes ||
+         encoded.value.size() >= config_.segment_target_bytes - pre_write_bytes);
+
+    std::string active_path;
+    std::string sealed_path;
+    if (will_seal) {
+        active_path =
+            join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, false));
+        sealed_path =
+            join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, true));
+        // Refuse to overwrite an existing sealed segment file BEFORE writing the slab.
+        struct stat existing_st{};
+        if (::stat(sealed_path.c_str(), &existing_st) == 0 || errno != ENOENT) {
+            lane_dirty_error_[idx] = true;
+            return Status::Error(StatusCode::IoError);
+        }
+    }
+
+    auto rollback_active_write = [&]() {
         const bool trunc_ok = (::ftruncate(active_fd, static_cast<off_t>(pre_write_bytes)) == 0);
-        const bool seek_ok = (::lseek(active_fd, static_cast<off_t>(pre_write_bytes), SEEK_SET) ==
-                              static_cast<off_t>(pre_write_bytes));
+        const bool seek_ok =
+            (::lseek(active_fd, static_cast<off_t>(pre_write_bytes), SEEK_SET) ==
+             static_cast<off_t>(pre_write_bytes));
         const Status sync_st = trunc_ok ? sync_file_fd(active_fd, config_.use_full_fsync)
                                         : Status::Error(StatusCode::IoError);
-        if (!trunc_ok || !seek_ok || !sync_st.ok()) {
+        if (trunc_ok && seek_ok && sync_st.ok()) {
+            active_segment_bytes_[idx] = pre_write_bytes;
+            active_slab_counts_[idx] = pre_slab_count;
+            active_has_records_[idx] = pre_has_records;
+        } else {
             ::close(active_fd);
             active_fd = -1;
             active_seg_id = 0U;
@@ -644,46 +669,24 @@ Status SlabFileBackend::append_slab(const FieldSlab& slab) {
             active_has_records_[idx] = false;
             lane_dirty_error_[idx] = true;
         }
+    };
+
+    if (const Status wr_st = write_all_fd(active_fd, encoded.value); !wr_st.ok()) {
+        rollback_active_write();
         return wr_st;
     }
 
-    active_segment_bytes_[idx] += encoded.value.size();
-    active_slab_counts_[idx] += 1U;
+    active_segment_bytes_[idx] = pre_write_bytes + encoded.value.size();
+    active_slab_counts_[idx] = pre_slab_count + 1U;
     if (!slab.records.empty()) {
         active_has_records_[idx] = true;
     }
 
-    if (config_.segment_target_bytes > 0U &&
-        active_segment_bytes_[idx] >= config_.segment_target_bytes) {
-        const std::string active_path =
-            join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, false));
-        const std::string sealed_path =
-            join_path(config_.data_dir, format_segment_filename(lane, active_seg_id, true));
-
-        // Refuse to overwrite an existing sealed segment file.
-        struct stat existing_st{};
-        if (::stat(sealed_path.c_str(), &existing_st) == 0 || errno != ENOENT) {
-            lane_dirty_error_[idx] = true;
-            return Status::Error(StatusCode::IoError);
-        }
-
+    if (will_seal) {
         const std::size_t data_bytes = active_segment_bytes_[idx];
         const auto footer = encode_seal_footer(active_slab_counts_[idx], data_bytes);
         if (const Status fwr_st = write_all_fd(active_fd, footer); !fwr_st.ok()) {
-            const bool trunc_ok = (::ftruncate(active_fd, static_cast<off_t>(data_bytes)) == 0);
-            const bool seek_ok = (::lseek(active_fd, static_cast<off_t>(data_bytes), SEEK_SET) ==
-                                  static_cast<off_t>(data_bytes));
-            const Status sync_st = trunc_ok ? sync_file_fd(active_fd, config_.use_full_fsync)
-                                            : Status::Error(StatusCode::IoError);
-            if (!trunc_ok || !seek_ok || !sync_st.ok()) {
-                ::close(active_fd);
-                active_fd = -1;
-                active_seg_id = 0U;
-                active_segment_bytes_[idx] = 0U;
-                active_slab_counts_[idx] = 0U;
-                active_has_records_[idx] = false;
-                lane_dirty_error_[idx] = true;
-            }
+            rollback_active_write();
             return fwr_st;
         }
 

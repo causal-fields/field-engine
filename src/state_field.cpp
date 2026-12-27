@@ -67,6 +67,14 @@ struct NonPermanentEntry {
 
 bool non_permanent_precedes(const NonPermanentEntry& lhs,
                             const NonPermanentEntry& rhs) noexcept {
+    const BucketId lhs_due =
+        lhs.is_superseded ? lhs.superseded.target_due_bucket : lhs.task.due_bucket;
+    const BucketId rhs_due =
+        rhs.is_superseded ? rhs.superseded.target_due_bucket : rhs.task.due_bucket;
+    if (lhs_due != rhs_due) {
+        return lhs_due < rhs_due;
+    }
+
     const uint64_t lhs_cv =
         lhs.is_superseded ? lhs.superseded.superseded_coalesce_version : lhs.task.coalesce_version;
     const uint64_t rhs_cv =
@@ -81,14 +89,6 @@ bool non_permanent_precedes(const NonPermanentEntry& lhs,
         rhs.is_superseded ? rhs.superseded.target_task_id : rhs.task.task_id;
     if (lhs_tid != rhs_tid) {
         return lhs_tid < rhs_tid;
-    }
-
-    const BucketId lhs_due =
-        lhs.is_superseded ? lhs.superseded.target_due_bucket : lhs.task.due_bucket;
-    const BucketId rhs_due =
-        rhs.is_superseded ? rhs.superseded.target_due_bucket : rhs.task.due_bucket;
-    if (lhs_due != rhs_due) {
-        return lhs_due < rhs_due;
     }
 
     const CoalescingKey lhs_ck =
@@ -221,11 +221,61 @@ TaskId derive_periodic_task_id(const std::string& job_id, UtcMs utc_slot_ts) noe
 StateField::StateField(StateFieldConfig config) : config_(config) {}
 
 Status StateField::join_slab(const FieldSlab& slab) {
+    return join_slab_impl(slab, false);
+}
+
+Status StateField::join_slab_for_recovery(const FieldSlab& slab) {
+    return join_slab_impl(slab, true);
+}
+
+Status StateField::finish_recovery_replay(UtcMs now_utc_ms) {
+    if (now_utc_ms > 0LL) {
+        (void)prune_settled_buckets(confirmed_gc_watermark_, now_utc_ms);
+    }
+    if (config_.max_active_entities == 0U) {
+        return Status::Ok();
+    }
+
+    std::unordered_map<EntityId, SeqNo> max_unsettled_seq;
+    auto note_unsettled = [&](EntityId eid, SeqNo seq) {
+        auto [it, ins] = max_unsettled_seq.emplace(eid, seq);
+        if (!ins && seq > it->second) {
+            it->second = seq;
+        }
+    };
+    for (const auto& [key, task] : pending_tasks_) {
+        (void)task;
+        note_unsettled(key.entity_id, key.seq);
+    }
+    for (const auto& [key, revoke] : revokes_) {
+        (void)revoke;
+        note_unsettled(key.entity_id, key.seq);
+    }
+
+    std::size_t live_active_entities = 0U;
+    for (const auto& [eid, cursor] : cursors_) {
+        const auto kit = known_seq_.find(eid);
+        const SeqNo known = (kit == known_seq_.end()) ? 0ULL : kit->second;
+        const auto uit = max_unsettled_seq.find(eid);
+        const bool has_unsettled =
+            (uit != max_unsettled_seq.end() && uit->second > cursor.settled_seq);
+        const bool retirable = cursor.closed && !has_unsettled && cursor.settled_seq >= known;
+        if (!retirable) {
+            ++live_active_entities;
+        }
+    }
+    if (live_active_entities > config_.max_active_entities) {
+        return Status::Error(StatusCode::FragmentBufferFull);
+    }
+    return Status::Ok();
+}
+
+Status StateField::join_slab_impl(const FieldSlab& slab, bool defer_capacity_check) {
     auto is_bucket_pruned = [&](BucketId bucket) noexcept -> bool {
         return confirmed_gc_watermark_ > 0ULL && bucket <= confirmed_gc_watermark_;
     };
 
-    // Validate all inputs and enforce max_active_entities BEFORE mutating any state.
+    // Validate all inputs and enforce resident max_active_entities BEFORE mutating any state.
     std::unordered_set<EntityId> new_entities;
     auto note_new_entity = [&](EntityId eid) {
         if (cursors_.find(eid) == cursors_.end()) {
@@ -257,82 +307,9 @@ Status StateField::join_slab(const FieldSlab& slab) {
         }
     }
 
-    if (config_.max_active_entities > 0U &&
+    if (!defer_capacity_check && config_.max_active_entities > 0U &&
         cursors_.size() + new_entities.size() > config_.max_active_entities) {
-        // Do not let already-retirable closed & fully-settled entities (awaiting TTL/GC
-        // retirement during crash recovery of un-GC'd segments) block monotone slab replay.
-        std::unordered_map<EntityId, EntityCursorRecord> merged_cursors = cursors_;
-        std::unordered_map<EntityId, SeqNo> merged_known = known_seq_;
-        std::unordered_map<EntityId, SeqNo> max_unsettled_seq;
-        auto note_unsettled = [&](EntityId eid, SeqNo seq) {
-            auto [it, ins] = max_unsettled_seq.emplace(eid, seq);
-            if (!ins && seq > it->second) {
-                it->second = seq;
-            }
-        };
-        auto note_merged_known = [&](EntityId eid, SeqNo seq) {
-            auto [it, ins] = merged_known.emplace(eid, seq);
-            if (!ins && seq > it->second) {
-                it->second = seq;
-            }
-        };
-        for (const auto& [key, task] : pending_tasks_) {
-            (void)task;
-            note_unsettled(key.entity_id, key.seq);
-        }
-        for (const auto& [key, revoke] : revokes_) {
-            (void)revoke;
-            note_unsettled(key.entity_id, key.seq);
-        }
-        for (const auto& record : slab.records) {
-            if (const auto* cursor = std::get_if<EntityCursorRecord>(&record)) {
-                auto [it, ins] = merged_cursors.emplace(cursor->entity_id, *cursor);
-                if (!ins) {
-                    it->second = merge_cursor(it->second, *cursor);
-                }
-                note_merged_known(cursor->entity_id, cursor->settled_seq);
-            } else if (const auto* lease = std::get_if<OwnershipLeaseRecord>(&record)) {
-                if (lease->owner_node_id == kInvalidNodeId || !is_bucket_pruned(lease->bucket_id)) {
-                    for (const auto& entry : lease->known_seq_vector) {
-                        note_merged_known(entry.entity_id, entry.known_seq);
-                    }
-                }
-            } else if (const auto* wm = std::get_if<CoalesceWatermarkRecord>(&record)) {
-                note_merged_known(wm->entity_id, wm->max_seq);
-            } else if (const auto* task = std::get_if<TaskRecord>(&record)) {
-                if (!is_bucket_pruned(task->due_bucket)) {
-                    merged_cursors.emplace(task->entity_id,
-                                           EntityCursorRecord{task->entity_id, 0ULL, false, 0LL, 0LL});
-                    note_merged_known(task->entity_id, task->seq);
-                    note_unsettled(task->entity_id, task->seq);
-                } else if (task->coalescing_key != 0ULL) {
-                    note_merged_known(task->entity_id, task->seq);
-                }
-            } else if (const auto* revoke = std::get_if<RevokeTombstoneRecord>(&record)) {
-                if (!is_bucket_pruned(revoke->target_due_bucket)) {
-                    merged_cursors.emplace(
-                        revoke->entity_id,
-                        EntityCursorRecord{revoke->entity_id, 0ULL, false, 0LL, 0LL});
-                    note_merged_known(revoke->entity_id, revoke->target_seq);
-                    note_unsettled(revoke->entity_id, revoke->target_seq);
-                }
-            }
-        }
-
-        std::size_t live_active_entities = 0U;
-        for (const auto& [eid, cursor] : merged_cursors) {
-            const auto kit = merged_known.find(eid);
-            const SeqNo known = (kit == merged_known.end()) ? 0ULL : kit->second;
-            const auto uit = max_unsettled_seq.find(eid);
-            const bool has_unsettled = (uit != max_unsettled_seq.end() && uit->second > cursor.settled_seq);
-            const bool retirable = cursor.closed && !has_unsettled && cursor.settled_seq >= known;
-            if (!retirable) {
-                ++live_active_entities;
-            }
-        }
-        if (live_active_entities > config_.max_active_entities) {
-            return Status::Error(StatusCode::FragmentBufferFull);
-        }
+        return Status::Error(StatusCode::FragmentBufferFull);
     }
 
     auto index_task = [&](const TaskRecord& task) {
