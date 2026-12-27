@@ -1233,6 +1233,20 @@ int run_node_mode(const NodeOptions& opts) {
 
     // Track locally known fenced buckets so stale owners don't spin.
     std::unordered_set<BucketId> fenced_away_buckets;
+    struct PendingFenceTakeover {
+        NodeId target_peer{kInvalidNodeId};
+        std::vector<NodeId> alive_nodes{};
+        std::vector<OwnershipLeaseRecord> handoffs{};
+        std::vector<PermitFluxRecord> reclaimed{};
+        std::unordered_set<BucketId> fenced_buckets{};
+        std::unordered_set<BucketId> superseded_buckets{};
+        std::unordered_set<SlotId> claimed_slots{};
+        std::unordered_set<SlotId> superseded_slots{};
+        bool durable_prepared{false};
+        FieldSlab durable_fence_slab{};
+        std::vector<std::vector<uint8_t>> outbound_frames{};
+    };
+    std::unordered_map<NodeId, PendingFenceTakeover> pending_fence_takeovers_;
     std::unordered_map<EntityId, SeqNo> local_next_seq;
     bool injection_done = (opts.tasks == 0ULL);
     bool ready_written = false;
@@ -1660,10 +1674,13 @@ int run_node_mode(const NodeOptions& opts) {
         }
 
         // 3. Peer timeout evaluation & deterministic fence takeover.
-        if (mono_now - last_timeout_eval_mono >= 250LL) {
-            last_timeout_eval_mono = mono_now;
-            sync.evaluate_peer_timeouts(utc_now);
-            (void)sync.evict_expired_fragments(utc_now);
+        const bool eval_timeouts_now = (mono_now - last_timeout_eval_mono >= 250LL);
+        if (eval_timeouts_now || !pending_fence_takeovers_.empty()) {
+            if (eval_timeouts_now) {
+                last_timeout_eval_mono = mono_now;
+                sync.evaluate_peer_timeouts(utc_now);
+                (void)sync.evict_expired_fragments(utc_now);
+            }
 
             std::vector<NodeId> alive_nodes;
             alive_nodes.push_back(opts.node_id);
@@ -1675,65 +1692,109 @@ int run_node_mode(const NodeOptions& opts) {
             }
             std::sort(alive_nodes.begin(), alive_nodes.end());
 
-            for (const auto& p : opts.peers) {
-                if (sync.peer_health(p.node_id) != PeerHealthState::TakingOver) {
-                    continue;
-                }
-                // Step 1: Build takeover proposal without mutating live state or permits.
-                std::vector<BucketId> my_takeover_buckets;
-                for (const auto& lease : state.all_bucket_leases()) {
-                    if (lease.owner_node_id == p.node_id && !alive_nodes.empty()) {
-                        const NodeId chosen =
-                            alive_nodes[static_cast<std::size_t>(lease.bucket_id % alive_nodes.size())];
-                        if (chosen == opts.node_id) {
-                            my_takeover_buckets.push_back(lease.bucket_id);
-                        }
+            // Process every active pending takeover on every tick (even if the peer resumed
+            // heartbeats mid-takeover) alongside any newly timed-out TakingOver peers.
+            std::vector<NodeId> takeover_peers;
+            takeover_peers.reserve(pending_fence_takeovers_.size() + opts.peers.size());
+            for (const auto& [pending_peer_id, _] : pending_fence_takeovers_) {
+                takeover_peers.push_back(pending_peer_id);
+            }
+            if (eval_timeouts_now) {
+                for (const auto& p : opts.peers) {
+                    if (sync.peer_health(p.node_id) == PeerHealthState::TakingOver &&
+                        pending_fence_takeovers_.count(p.node_id) == 0U) {
+                        takeover_peers.push_back(p.node_id);
                     }
                 }
-                const auto handoffs =
-                    sync.build_fence_handoff(p.node_id, my_takeover_buckets, state);
+            }
+            std::sort(takeover_peers.begin(), takeover_peers.end());
 
-                PermitField staged_permits(pf_cfg);
-                (void)staged_permits.absorb_flux_batch(permits.snapshot_flux_records());
-                const auto reclaimed =
-                    staged_permits.fence_failed_node(p.node_id, alive_nodes, utc_now);
+            for (const NodeId peer_id : takeover_peers) {
+                auto pending_it = pending_fence_takeovers_.find(peer_id);
+                if (pending_it == pending_fence_takeovers_.end()) {
+                    // Step 1: Build takeover proposal without mutating live state or permits.
+                    std::vector<BucketId> my_takeover_buckets;
+                    for (const auto& lease : state.all_bucket_leases()) {
+                        if (lease.owner_node_id == peer_id && !alive_nodes.empty()) {
+                            const NodeId chosen =
+                                alive_nodes[static_cast<std::size_t>(lease.bucket_id % alive_nodes.size())];
+                            if (chosen == opts.node_id) {
+                                my_takeover_buckets.push_back(lease.bucket_id);
+                            }
+                        }
+                    }
+                    PendingFenceTakeover plan{};
+                    plan.target_peer = peer_id;
+                    plan.alive_nodes = alive_nodes;
+                    plan.handoffs =
+                        sync.build_fence_handoff(peer_id, my_takeover_buckets, state);
 
-                FieldSlab fence_slab{};
-                fence_slab.header.flags = 0U;
-                fence_slab.header.origin_node_id = opts.node_id;
-                fence_slab.header.lane_id = static_cast<uint8_t>(HorizonLane::Near);
-                fence_slab.header.slab_seq = next_slab_seq;
-                fence_slab.header.created_utc_ms = utc_now;
+                    PermitField staged_permits(pf_cfg);
+                    (void)staged_permits.absorb_flux_batch(permits.snapshot_flux_records());
+                    plan.reclaimed =
+                        staged_permits.fence_failed_node(peer_id, alive_nodes, utc_now);
 
-                // Step 2: Fence every target bucket on LinearizableSink; abort & retry on any failure.
+                    // Persist before attempting any external sink fence_bucket/claim_slot RPC
+                    // so partial fencing is driven to completion even if heartbeats resume.
+                    pending_it = pending_fence_takeovers_.emplace(peer_id, std::move(plan)).first;
+                }
+                PendingFenceTakeover& pending = pending_it->second;
+
+                // Step 2: Fence every target bucket on LinearizableSink; retry on transient failure
+                // without duplicating buckets already fenced on earlier attempts.
                 bool all_buckets_fenced = true;
-                for (const auto& h : handoffs) {
+                for (const auto& h : pending.handoffs) {
+                    if (pending.fenced_buckets.count(h.bucket_id) > 0U ||
+                        pending.superseded_buckets.count(h.bucket_id) > 0U) {
+                        continue;
+                    }
                     StatusCode fcode = StatusCode::IoError;
-                    if (!sink_client.fence_bucket(h.bucket_id, h.epoch_gen, fcode) ||
-                        fcode != StatusCode::Ok) {
+                    if (!sink_client.fence_bucket(h.bucket_id, h.epoch_gen, fcode)) {
                         all_buckets_fenced = false;
                         break;
                     }
-                    fence_slab.records.emplace_back(h);
+                    if (fcode == StatusCode::Ok) {
+                        pending.fenced_buckets.insert(h.bucket_id);
+                    } else if (fcode == StatusCode::StaleGeneration ||
+                               fcode == StatusCode::BelowGcWatermark) {
+                        pending.superseded_buckets.insert(h.bucket_id);
+                        if (fcode == StatusCode::StaleGeneration) {
+                            fenced_away_buckets.insert(h.bucket_id);
+                        }
+                    } else {
+                        all_buckets_fenced = false;
+                        break;
+                    }
                 }
                 if (!all_buckets_fenced) {
                     ++metrics.fence_takeover_retries;
                     continue;
                 }
 
-                // Step 3: Claim every reclaimed permit slot on LinearizableSink; abort & retry on any failure.
+                // Step 3: Claim every reclaimed permit slot on LinearizableSink; retry on transient
+                // failure without duplicating slots already claimed on earlier attempts.
                 bool all_slots_claimed = true;
-                for (const auto& rf : reclaimed) {
+                for (const auto& rf : pending.reclaimed) {
+                    if (pending.claimed_slots.count(rf.slot_id) > 0U ||
+                        pending.superseded_slots.count(rf.slot_id) > 0U) {
+                        continue;
+                    }
                     StatusCode ccode = StatusCode::IoError;
                     NodeId obs_owner = kInvalidNodeId;
                     SlotGen obs_gen = 0ULL;
                     if (!sink_client.claim_slot(rf.slot_id, rf.slot_gen, opts.node_id,
-                                                ccode, obs_owner, obs_gen) ||
-                        ccode != StatusCode::Ok) {
+                                                ccode, obs_owner, obs_gen)) {
                         all_slots_claimed = false;
                         break;
                     }
-                    fence_slab.records.emplace_back(rf);
+                    if (ccode == StatusCode::Ok) {
+                        pending.claimed_slots.insert(rf.slot_id);
+                    } else if (ccode == StatusCode::StaleGeneration) {
+                        pending.superseded_slots.insert(rf.slot_id);
+                    } else {
+                        all_slots_claimed = false;
+                        break;
+                    }
                 }
                 if (!all_slots_claimed) {
                     ++metrics.fence_takeover_retries;
@@ -1741,40 +1802,73 @@ int run_node_mode(const NodeOptions& opts) {
                 }
 
                 // Step 4: Persist + fsync FenceNotice slab BEFORE applying/confirming/broadcasting.
-                std::vector<std::vector<uint8_t>> outbound_frames;
-                if (!fence_slab.records.empty()) {
-                    auto frames_res =
-                        sync.prepare_durable_outbound(*storage, fence_slab, UdpMessageKind::FenceNotice);
-                    if (!frames_res.ok()) {
-                        ++metrics.fence_takeover_retries;
-                        continue;
+                if (!pending.durable_prepared) {
+                    FieldSlab fence_slab{};
+                    fence_slab.header.flags = 0U;
+                    fence_slab.header.origin_node_id = opts.node_id;
+                    fence_slab.header.lane_id = static_cast<uint8_t>(HorizonLane::Near);
+                    fence_slab.header.slab_seq = next_slab_seq;
+                    fence_slab.header.created_utc_ms = utc_now;
+                    for (const auto& h : pending.handoffs) {
+                        if (pending.fenced_buckets.count(h.bucket_id) > 0U) {
+                            fence_slab.records.emplace_back(h);
+                        }
                     }
-                    ++next_slab_seq;
-                    outbound_frames = std::move(frames_res.value);
+                    for (const auto& rf : pending.reclaimed) {
+                        if (pending.claimed_slots.count(rf.slot_id) > 0U) {
+                            fence_slab.records.emplace_back(rf);
+                        }
+                    }
+                    if (!fence_slab.records.empty()) {
+                        auto frames_res = sync.prepare_durable_outbound(
+                            *storage, fence_slab, UdpMessageKind::FenceNotice);
+                        if (!frames_res.ok()) {
+                            ++metrics.fence_takeover_retries;
+                            continue;
+                        }
+                        ++next_slab_seq;
+                        pending.outbound_frames = std::move(frames_res.value);
+                        pending.durable_fence_slab = std::move(fence_slab);
+                    }
+                    pending.durable_prepared = true;
                 }
 
                 // Step 5: All external fencing, slot claims, and durable fsync succeeded;
-                // now commit to live state/permits, broadcast FenceNotice, and confirm peer fenced.
-                if (!fence_slab.records.empty()) {
-                    (void)state.join_slab(fence_slab);
-                    (void)sync.absorb_slab_leases(fence_slab);
-                    for (const auto& h : handoffs) {
-                        fenced_away_buckets.erase(h.bucket_id);
+                // now commit to live state/permits, broadcast FenceNotice, confirm peer fenced,
+                // and erase the reconciled takeover entry.
+                if (!pending.durable_fence_slab.records.empty()) {
+                    (void)state.join_slab(pending.durable_fence_slab);
+                    (void)sync.absorb_slab_leases(pending.durable_fence_slab);
+                    for (const auto& h : pending.handoffs) {
+                        if (pending.fenced_buckets.count(h.bucket_id) > 0U) {
+                            fenced_away_buckets.erase(h.bucket_id);
+                        }
                     }
-                    if (!reclaimed.empty()) {
-                        (void)permits.absorb_flux_batch(reclaimed);
-                        for (const auto& rf : reclaimed) {
+                    std::vector<PermitFluxRecord> confirmed_reclaimed;
+                    confirmed_reclaimed.reserve(pending.claimed_slots.size());
+                    for (const auto& rf : pending.reclaimed) {
+                        if (pending.claimed_slots.count(rf.slot_id) > 0U) {
+                            confirmed_reclaimed.push_back(rf);
+                        }
+                    }
+                    if (!confirmed_reclaimed.empty()) {
+                        (void)permits.absorb_flux_batch(confirmed_reclaimed);
+                        for (const auto& rf : confirmed_reclaimed) {
                             (void)permits.confirm_slot_claim(rf.slot_id, rf.slot_gen);
                         }
                     }
                 }
-                (void)permits.fence_failed_node(p.node_id, alive_nodes, utc_now);
-                if (!outbound_frames.empty()) {
-                    broadcast_datagrams(udp_fd, outbound_frames, opts.peers, metrics);
+                if (sync.peer_health(peer_id) == PeerHealthState::TakingOver &&
+                    pending.superseded_slots.empty()) {
+                    (void)permits.fence_failed_node(peer_id, pending.alive_nodes, utc_now);
                 }
-                if (sync.confirm_peer_fenced(p.node_id).ok()) {
+                if (!pending.outbound_frames.empty()) {
+                    broadcast_datagrams(udp_fd, pending.outbound_frames, opts.peers, metrics);
+                }
+                if (sync.confirm_peer_fenced(peer_id).ok()) {
                     ++metrics.peers_fenced;
                 }
+                pending_fence_takeovers_.erase(pending_it);
             }
         }
 

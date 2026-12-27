@@ -1141,6 +1141,7 @@ bool send_sink_tcp_command(const std::string& host_port,
 }
 
 bool query_sink_stats_tcp(const std::string& host_port, std::map<std::string, int64_t>& out) {
+    out.clear();
     std::string line;
     if (!send_sink_tcp_command(host_port, "STATS\n", line, 2000)) {
         return false;
@@ -1154,6 +1155,25 @@ bool query_sink_stats_tcp(const std::string& host_port, std::map<std::string, in
         const std::size_t eq = tok.find('=');
         if (eq != std::string::npos) {
             out[tok.substr(0U, eq)] = std::strtoll(tok.substr(eq + 1U).c_str(), nullptr, 10);
+        }
+    }
+    return true;
+}
+
+bool has_required_sink_audit_keys(const std::map<std::string, int64_t>& stats) {
+    static constexpr const char* kRequiredKeys[] = {
+        "executed",
+        "revoked",
+        "unique_settled",
+        "unique_executed",
+        "unique_revoked",
+        "duplicate_execution_successes",
+        "duplicate_revoke_successes",
+        "dual_outcome_violations",
+    };
+    for (const char* key : kRequiredKeys) {
+        if (stats.find(key) == stats.end()) {
+            return false;
         }
     }
     return true;
@@ -1297,17 +1317,18 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
              "--bootstrap-initial", "--stats-out", (dir.path / "n3.stats").string()},
             (dir.path / "n3.log").string()));
 
-        std::map<std::string, int64_t> sink_st;
-        const bool converged = wait_for_sink_total(sink_addr, expected_total, 15000, sink_st);
+        std::map<std::string, int64_t> pre_stop_stats;
+        const bool converged = wait_for_sink_total(sink_addr, expected_total, 15000, pre_stop_stats);
         const int64_t converge_ms = now_mono_ms() - t0;
 
         n1.stop_graceful();
         n2.stop_graceful();
         n3.stop_graceful();
 
-        std::set<std::pair<EntityId, SeqNo>> settled_keys;
-        const bool got_keys = query_sink_settled_keys_tcp(sink_addr, settled_keys);
-        (void)query_sink_stats_tcp(sink_addr, sink_st);
+        std::set<std::pair<EntityId, SeqNo>> final_keys;
+        const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
+        std::map<std::string, int64_t> final_stats;
+        const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1328,29 +1349,33 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
             s1.at("udp_auth_failures") + s2.at("udp_auth_failures") + s3.at("udp_auth_failures");
 
         BENCH_CHECK(converged, "4a: cluster did not converge within timeout");
-        BENCH_CHECK(got_keys, "4a: failed to query SETTLED_KEYS from sink");
-        BENCH_CHECK(sink_st["unique_executed"] + sink_st["unique_revoked"] == expected_total,
+        BENCH_CHECK(got_final_keys, "4a: final post-stop SETTLED_KEYS query failed");
+        BENCH_CHECK(got_final_stats, "4a: final post-stop STATS query failed");
+        BENCH_CHECK(has_required_sink_audit_keys(final_stats),
+                    "4a: final post-stop STATS missing required audit keys");
+        BENCH_CHECK(final_stats.at("unique_executed") + final_stats.at("unique_revoked") ==
+                        expected_total,
                     "4a: unique_executed + unique_revoked mismatch");
-        BENCH_CHECK(sink_st["unique_settled"] == expected_total,
+        BENCH_CHECK(final_stats.at("unique_settled") == expected_total,
                     "4a: unique_settled count mismatch");
-        BENCH_CHECK(sink_st["executed"] == sink_st["unique_executed"] &&
-                        sink_st["revoked"] == sink_st["unique_revoked"],
+        BENCH_CHECK(final_stats.at("executed") == final_stats.at("unique_executed") &&
+                        final_stats.at("revoked") == final_stats.at("unique_revoked"),
                     "4a: raw sink counters diverged from independent unique audit");
-        BENCH_CHECK(sink_st["duplicate_execution_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_execution_successes") == 0,
                     "4a: duplicate execution success detected by independent sink audit");
-        BENCH_CHECK(sink_st["duplicate_revoke_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_revoke_successes") == 0,
                     "4a: duplicate revoke success detected by independent sink audit");
-        BENCH_CHECK(sink_st["dual_outcome_violations"] == 0, "4a: dual outcome violation");
-        BENCH_CHECK(settled_keys == expected_keys,
+        BENCH_CHECK(final_stats.at("dual_outcome_violations") == 0, "4a: dual outcome violation");
+        BENCH_CHECK(final_keys == expected_keys,
                     "4a: settled task key set mismatch against expected workload keys");
         BENCH_CHECK(total_frag_tx > 0 && total_frag_rx > 0,
                     "4a: expected real MTU-1200 UDP fragmentation & reassembly");
         BENCH_CHECK(total_auth_fail == 0, "4a: unexpected HMAC auth failures");
 
         std::cout << "  4a_steady_state: unique_settled="
-                  << sink_st["unique_settled"] << "/" << expected_total
-                  << " unique_executed=" << sink_st["unique_executed"]
-                  << " unique_revoked=" << sink_st["unique_revoked"]
+                  << final_stats.at("unique_settled") << "/" << expected_total
+                  << " unique_executed=" << final_stats.at("unique_executed")
+                  << " unique_revoked=" << final_stats.at("unique_revoked")
                   << " dup_exec=0 dup_rev=0 keys_exact=1"
                   << " converge_ms=" << converge_ms
                   << " frag_tx_slabs=" << total_frag_tx
@@ -1439,17 +1464,18 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
              "--stats-out", (dir.path / "n3_restarted.stats").string()},
             (dir.path / "n3_restarted.log").string()));
 
-        std::map<std::string, int64_t> sink_st;
-        const bool converged = wait_for_sink_total(sink_addr, expected_total, 18000, sink_st);
+        std::map<std::string, int64_t> pre_stop_stats;
+        const bool converged = wait_for_sink_total(sink_addr, expected_total, 18000, pre_stop_stats);
         const int64_t recovery_converge_ms = now_mono_ms() - restart_t0;
 
         n1.stop_graceful();
         n2.stop_graceful();
         n3_restarted.stop_graceful();
 
-        std::set<std::pair<EntityId, SeqNo>> settled_keys;
-        const bool got_keys = query_sink_settled_keys_tcp(sink_addr, settled_keys);
-        (void)query_sink_stats_tcp(sink_addr, sink_st);
+        std::set<std::pair<EntityId, SeqNo>> final_keys;
+        const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
+        std::map<std::string, int64_t> final_stats;
+        const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1459,26 +1485,30 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
 
         const auto s3 = parse_kv_file(dir.path / "n3_restarted.stats");
         BENCH_CHECK(converged, "4b: cluster did not converge after SIGKILL + disk recovery");
-        BENCH_CHECK(got_keys, "4b: failed to query SETTLED_KEYS from sink");
+        BENCH_CHECK(got_final_keys, "4b: final post-stop SETTLED_KEYS query failed");
+        BENCH_CHECK(got_final_stats, "4b: final post-stop STATS query failed");
+        BENCH_CHECK(has_required_sink_audit_keys(final_stats),
+                    "4b: final post-stop STATS missing required audit keys");
         BENCH_CHECK(s3.at("recovered_from_disk") == 1 && s3.at("recovered_slabs") > 0,
                     "4b: restarted SlabFileBackend node must recover slabs from disk");
-        BENCH_CHECK(sink_st["unique_executed"] + sink_st["unique_revoked"] == expected_total,
+        BENCH_CHECK(final_stats.at("unique_executed") + final_stats.at("unique_revoked") ==
+                        expected_total,
                     "4b: unique_executed + unique_revoked mismatch after crash recovery");
-        BENCH_CHECK(sink_st["unique_settled"] == expected_total,
+        BENCH_CHECK(final_stats.at("unique_settled") == expected_total,
                     "4b: unique_settled mismatch after crash recovery");
-        BENCH_CHECK(sink_st["executed"] == sink_st["unique_executed"] &&
-                        sink_st["revoked"] == sink_st["unique_revoked"],
+        BENCH_CHECK(final_stats.at("executed") == final_stats.at("unique_executed") &&
+                        final_stats.at("revoked") == final_stats.at("unique_revoked"),
                     "4b: raw sink counters diverged from independent unique audit");
-        BENCH_CHECK(sink_st["duplicate_execution_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_execution_successes") == 0,
                     "4b: duplicate execution success after crash recovery");
-        BENCH_CHECK(sink_st["duplicate_revoke_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_revoke_successes") == 0,
                     "4b: duplicate revoke success after crash recovery");
-        BENCH_CHECK(sink_st["dual_outcome_violations"] == 0, "4b: dual outcome violation");
-        BENCH_CHECK(settled_keys == expected_keys,
+        BENCH_CHECK(final_stats.at("dual_outcome_violations") == 0, "4b: dual outcome violation");
+        BENCH_CHECK(final_keys == expected_keys,
                     "4b: settled task key set mismatch after crash recovery");
 
         std::cout << "  4b_sigkill_disk_recovery: unique_settled="
-                  << sink_st["unique_settled"] << "/" << expected_total
+                  << final_stats.at("unique_settled") << "/" << expected_total
                   << " dup_exec=0 dup_rev=0 keys_exact=1"
                   << " recovered_slabs=" << s3.at("recovered_slabs")
                   << " recovery_converge_ms=" << recovery_converge_ms
@@ -1567,17 +1597,18 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
              "--stats-out", (dir.path / "n3_observer.stats").string()},
             (dir.path / "n3_observer.log").string()));
 
-        std::map<std::string, int64_t> sink_st;
-        const bool converged = wait_for_sink_total(sink_addr, expected_total, 20000, sink_st);
+        std::map<std::string, int64_t> pre_stop_stats;
+        const bool converged = wait_for_sink_total(sink_addr, expected_total, 20000, pre_stop_stats);
         const int64_t converge_ms = now_mono_ms() - restart_t0;
 
         n1.stop_graceful();
         n2.stop_graceful();
         n3_observer.stop_graceful();
 
-        std::set<std::pair<EntityId, SeqNo>> settled_keys;
-        const bool got_keys = query_sink_settled_keys_tcp(sink_addr, settled_keys);
-        (void)query_sink_stats_tcp(sink_addr, sink_st);
+        std::set<std::pair<EntityId, SeqNo>> final_keys;
+        const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
+        std::map<std::string, int64_t> final_stats;
+        const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1592,7 +1623,10 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
             s1.at("udp_dropped_sim") + s2.at("udp_dropped_sim") + s3.at("udp_dropped_sim");
 
         BENCH_CHECK(converged, "4c: cluster did not converge under 15% packet drop + observer restart");
-        BENCH_CHECK(got_keys, "4c: failed to query SETTLED_KEYS from sink");
+        BENCH_CHECK(got_final_keys, "4c: final post-stop SETTLED_KEYS query failed");
+        BENCH_CHECK(got_final_stats, "4c: final post-stop STATS query failed");
+        BENCH_CHECK(has_required_sink_audit_keys(final_stats),
+                    "4c: final post-stop STATS missing required audit keys");
         BENCH_CHECK(s3.at("started_as_cold_observer") == 1,
                     "4c: restarted InMemoryBackend node must start as ColdStartObserver");
         BENCH_CHECK(s3.at("observer_writes_blocked") >= 1,
@@ -1604,23 +1638,24 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         BENCH_CHECK(s3.at("observer_full_snapshot_verified") == 1,
                     "4c: ColdStartObserver must verify a full 7-item snapshot before exiting observer state");
         BENCH_CHECK(total_dropped > 0, "4c: expected simulated UDP packet drops > 0");
-        BENCH_CHECK(sink_st["unique_executed"] + sink_st["unique_revoked"] == expected_total,
+        BENCH_CHECK(final_stats.at("unique_executed") + final_stats.at("unique_revoked") ==
+                        expected_total,
                     "4c: unique_executed + unique_revoked mismatch");
-        BENCH_CHECK(sink_st["unique_settled"] == expected_total,
+        BENCH_CHECK(final_stats.at("unique_settled") == expected_total,
                     "4c: unique_settled count mismatch");
-        BENCH_CHECK(sink_st["executed"] == sink_st["unique_executed"] &&
-                        sink_st["revoked"] == sink_st["unique_revoked"],
+        BENCH_CHECK(final_stats.at("executed") == final_stats.at("unique_executed") &&
+                        final_stats.at("revoked") == final_stats.at("unique_revoked"),
                     "4c: raw sink counters diverged from independent unique audit");
-        BENCH_CHECK(sink_st["duplicate_execution_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_execution_successes") == 0,
                     "4c: duplicate execution success detected under drop + observer restart");
-        BENCH_CHECK(sink_st["duplicate_revoke_successes"] == 0,
+        BENCH_CHECK(final_stats.at("duplicate_revoke_successes") == 0,
                     "4c: duplicate revoke success detected under drop + observer restart");
-        BENCH_CHECK(sink_st["dual_outcome_violations"] == 0, "4c: dual outcome violation");
-        BENCH_CHECK(settled_keys == expected_keys,
+        BENCH_CHECK(final_stats.at("dual_outcome_violations") == 0, "4c: dual outcome violation");
+        BENCH_CHECK(final_keys == expected_keys,
                     "4c: settled task key set mismatch under drop + observer restart");
 
         std::cout << "  4c_sigkill_observer_drop15: unique_settled="
-                  << sink_st["unique_settled"] << "/" << expected_total
+                  << final_stats.at("unique_settled") << "/" << expected_total
                   << " dup_exec=0 dup_rev=0 keys_exact=1"
                   << " observer_writes_blocked=" << s3.at("observer_writes_blocked")
                   << " full_snap_verified=" << s3.at("observer_full_snapshot_verified")
