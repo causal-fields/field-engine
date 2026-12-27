@@ -2,13 +2,14 @@
 
 `field-engine` 是一个基于 C++20、零外部依赖的去中心化因果任务调度与守恒并发控制引擎原型。
 
-> **当前阶段：`v0.1.0-alpha`（Stage 3 核心 C++20 内核实现 + 第 2 轮红队收口硬修完成）**。
-> 核心 `.cpp` 模块与 11 组单元测试/性质/并发/回归测试已完成，并在 macOS `arm64`（Apple clang 21，Release / ASan+UBSan / CMake+CTest）与 Linux `x86_64`（GCC 11.4，Release / ASan+UBSan）实测 11/11 通过、零编译告警；Bench 1–4 多进程故障验证基准**尚未编写与执行**，本仓库目前不包含任何基准吞吐/延迟实测数据。
+> **当前阶段：`v0.1.0-alpha`（Stage 3 C++20 核心引擎 + Stage 4 单机多进程压测与三机跨架构/跨广域故障验证完成）**。
+> 核心 `.cpp` 模块与 12 组单元测试/性质/并发/回归测试在 macOS `arm64`（Apple Clang 21.0.0，Release / ASan+UBSan）与 Linux `x86_64`（G++ 11.4.0，Release / ASan+UBSan）均 12/12 通过、零编译告警；单机 Bench 1–4 与三机异构集群（macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`）真实 POSIX UDP / `SIGKILL` 故障验证全部通过，完整实测记录与边界披露见 [results/benchmarks.md](results/benchmarks.md)。
 
 ## 仓库约束与架构文档
 
 - 工程与文档规范：[AGENTS.md](AGENTS.md)（文档诚实边界、领域无关原则、防跑偏/防退化约束、2 轮硬修上限与隐私红线）
 - 详细架构规约：[DESIGN.md](DESIGN.md)（统一 `FieldSlab` 帧格式、双存储后端、因果与时间通道、UDP 分片同步与守恒配额场）
+- 基准与多机实测报告：[results/benchmarks.md](results/benchmarks.md)（证据等级 3/4 实测数据、跨架构三机故障注入记录与局限披露）
 
 ## 核心设计摘要
 
@@ -46,16 +47,22 @@ field-engine/
 │   ├── permit_field.cpp
 │   ├── sync_protocol.cpp
 │   └── sink_interface.cpp
-└── tests/
-    ├── CMakeLists.txt
-    └── test_field_engine.cpp           # 11 组单元、并半格性质、并发、EFBIG 回滚、FSEL 封口校验与 3 节点 E2E 回归测试
+├── tests/
+│   ├── CMakeLists.txt
+│   └── test_field_engine.cpp           # 12 组单元、并半格性质、并发、EFBIG 回滚、FSEL 封口校验与 3 节点 E2E 回归测试
+├── benchmarks/
+│   ├── CMakeLists.txt
+│   ├── field_engine_node.cpp           # 独立 OS 进程节点（真实 POSIX UDP 同步 + 共享 TCP LinearizableSink 服务）
+│   └── bench_field_engine.cpp          # Bench 1–4 综合吞吐、地平线 GC、并发竞态与本地 3 进程故障集群驱动
+└── results/
+    └── benchmarks.md                   # 脱敏实测报告（单机 Bench 1–4 + 三机跨架构/跨广域故障验证）
 ```
 
 ## 跨平台与零依赖构建
 
 目标平台与编译器（仅依赖 C++20 STL + POSIX API，无 OpenSSL/Boost 等外部库）：
 
-- macOS：`arm64`，Apple clang 21+，`F_FULLFSYNC`
+- macOS：`arm64`，Apple Clang 21+，`F_FULLFSYNC`
 - Linux：`x86_64`，GCC 11.4+ / Clang，`fdatasync`
 
 ### 方式一：CMake
@@ -64,6 +71,7 @@ field-engine/
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
 ctest --test-dir build --output-on-failure
+./build/benchmarks/field_engine_bench --bench all
 
 # 启用 AddressSanitizer 与 UndefinedBehaviorSanitizer
 cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug -DFIELD_ENGINE_SANITIZERS=ON
@@ -74,20 +82,23 @@ ctest --test-dir build-san --output-on-failure
 ### 方式二：零依赖 Makefile（适用于仅有 g++/clang++ 与 make 的环境）
 
 ```bash
-# 默认 c++（macOS Apple clang），Linux 可显式切换 CXX=g++
-make header-check && make test && make asan-test
-make CXX=g++ header-check && make CXX=g++ test && make CXX=g++ asan-test
+# 默认 clang++（macOS Apple Clang），Linux 可显式切换 CXX=g++
+make all && make test && make asan-test && make bench
+make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test && make CXX=g++ bench
 ```
 
-## 验证状态
+## 验证状态（证据等级 3 / 4）
 
-| 验证项 | 当前状态 | 说明 |
-| --- | --- | --- |
-| 单元测试、性质测试与 `ASan`/`UBSan` | **已通过（11/11）** | macOS `arm64`（Apple clang 21，Release / ASan+UBSan / CMake+CTest）与 Linux `x86_64`（GCC 11.4，Release / ASan+UBSan）均 11/11 通过、零编译告警 |
-| Bench 1：`SIGKILL` 崩溃恢复与 `fsync`-before-send | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
-| Bench 2：网络分区与按桶/按槽围栏接管 | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
-| Bench 3：热键突发、结合律合并与跨通道守恒配额 | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
-| Bench 4：有界时钟偏斜封口与在途执行/撤销竞态 | 未执行（Planned） | 规划见 `DESIGN.md` 第 6.2 节 |
+完整原始指标、复现命令与测试边界见 [results/benchmarks.md](results/benchmarks.md)。
+
+| 验证项 | 证据等级 | 当前状态 | 关键实测摘要 |
+| --- | --- | --- | --- |
+| 单元测试、性质测试与 `ASan`/`UBSan` | Tier 3 | **已通过（12/12）** | macOS `arm64`（Apple Clang 21.0.0）与 Linux `x86_64`（G++ 11.4.0）Release / ASan+UBSan 全通过、零告警 |
+| Bench 1：统一 `FieldSlab` 存储与热键合并 | Tier 4 | **已通过** | `InMemory` 2.34M / 2.00M rec/s；`SlabFile`（含刷盘）25.5k / 38.6k rec/s；热键合并 5,000 -> 50 胜出、4,950 撤销 |
+| Bench 2：Near/Far 隔离、残余重吸收与 GC | Tier 4 | **已通过** | `unlink` 11 个 Near 段、1 个 Far 段无损、释放 80.2% 磁盘空间、恢复 40 存活任务、0 旧桶复活 |
+| Bench 3：并发执行 vs 撤销竞态与围栏 | Tier 4 | **已通过** | 2,000 任务 715k / 515k ops/s；双终态 0、重复执行 0、200 次过期代际全拒、配额 16/16 守恒 |
+| Bench 4：单机 3 进程真实 UDP 故障集群 | Tier 4 | **已通过** | 稳态（180/180）、`SIGKILL` 磁盘恢复（144/144）、内存观察者+15%丢包（120/120）全通过，零安全违例 |
+| 三机跨架构/跨广域异构故障集群（3H-A/B/C） | Tier 4 | **已通过** | macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`（`--mtu 1200` 分片重组），3H-A（180/180）、3H-B Linux `SIGKILL` 磁盘恢复（144/144，恢复 9 片）、3H-C WAN 内存观察者+10%丢包（120/120，拦截 28 次过早写入，421 ms 完成引导），全场景 0 双终态 / 0 重复执行 / 0 HMAC 失败 / 16/16 配额守恒 |
 
 ## 显式非目标
 

@@ -43,10 +43,12 @@ OBJS := $(patsubst src/%.cpp,$(BUILD_DIR)/obj/%.o,$(SRCS))
 LIB := $(BUILD_DIR)/libfield_engine.a
 TEST_SRCS := $(wildcard tests/*.cpp)
 TEST_BIN := $(BUILD_DIR)/field_engine_tests
+NODE_BIN := $(BUILD_DIR)/field_engine_node
+BENCH_BIN := $(BUILD_DIR)/field_engine_bench
 
-.PHONY: all lib test asan-test header-check clean
+.PHONY: all lib test asan-test benchmarks bench header-check clean
 
-all: lib $(TEST_BIN)
+all: lib $(TEST_BIN) $(NODE_BIN) $(BENCH_BIN)
 
 lib: $(LIB)
 
@@ -63,6 +65,21 @@ $(TEST_BIN): $(LIB) $(TEST_SRCS) $(HEADERS)
 	@mkdir -p $(BUILD_DIR)
 	$(CXX) $(CXXFLAGS) $(TEST_SRCS) $(LIB) -o $@ $(LDFLAGS)
 	@echo "Built $(TEST_BIN)"
+
+$(NODE_BIN): $(LIB) benchmarks/field_engine_node.cpp $(HEADERS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) benchmarks/field_engine_node.cpp $(LIB) -o $@ $(LDFLAGS)
+	@echo "Built $(NODE_BIN)"
+
+$(BENCH_BIN): $(LIB) benchmarks/bench_field_engine.cpp $(HEADERS)
+	@mkdir -p $(BUILD_DIR)
+	$(CXX) $(CXXFLAGS) benchmarks/bench_field_engine.cpp $(LIB) -o $@ $(LDFLAGS)
+	@echo "Built $(BENCH_BIN)"
+
+benchmarks: $(NODE_BIN) $(BENCH_BIN)
+
+bench: $(NODE_BIN) $(BENCH_BIN)
+	$(BENCH_BIN) --bench all
 
 test: $(TEST_BIN)
 	$(TEST_BIN)
