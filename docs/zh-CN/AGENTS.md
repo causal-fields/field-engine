@@ -9,7 +9,7 @@
 - **禁止产品替代宣称**：严禁撰写任何“替代特定商业/开源消息中间件、定时调度系统、时序数据库或协调服务”的宣传性对比、替代口径或泛化外推；文档只如实陈述本引擎的数据结构、协议机制、前置假设、实测范围与已知局限。
 - **克制的分布式系统工程术语**：严禁概念偷换，包括但不限于：
   - 不得将需要线性一致下游仲裁才能成立的互斥终态（`Executed` vs `Revoked`）误称为“纯并半格收敛”；
-  - 不得将受活跃实体规模约束的实体游标开销（$O(|E_{\text{active}}|)$）简写为无条件 $O(1)$；
+  - 不得将受活跃实体规模约束的实体游标开销（$`O(|E_{\text{active}}|)`$）简写为无条件 $O(1)$；
   - 不得将单机回环或受控多进程基准结论外推为跨地域生产级 SLA。
 - **如实披露前置条件与局限**：所有前置依赖（线性一致下游汇点、有界时钟偏斜窗口 $|\Delta t| < \Delta_{\text{seal}}$、纯 UTC 单调时间基准、存储持久化与目录 `fsync` 顺序）与已知退化边界，必须在 `DESIGN.md` 与 `README.md` 显著位置集中说明。
 - **未执行项明确标注**：尚未编写或尚未运行的测试、Sanitizer 检验与多进程基准，必须显式标注为“规划中 / 尚未执行”，严禁预填估算数据。
@@ -54,7 +54,7 @@
 
 - **节点互斥严格全序选票**：`EpochGen` 与 `SlotGen` 统一编码为 `(round << 16) | owner_node_id`，彻底消除同代平局；
 - **结合律活跃窗口热键合并**：以 `(EntityId, SeqNo)` 为主索引，按 `(entity_id, coalescing_key)` 单调水位确定性将被覆盖旧序号转为 `RevokeTombstone(SupersededByCoalesce)` 经汇点按序撤销结算，严禁直接删旧记录导致因果死锁；
-- **单调撤销与在途保护**：`RevokeTombstone` 携带 `target_due_bucket` 随 `FieldSlab` 传播，汇点 `try_revoke` 必须原子校验前驱已结算、目标不在途执行（$m \notin \text{sink\_active}$）、目标仍未决与按桶围栏；
+- **单调撤销与在途保护**：`RevokeTombstone` 携带 `target_due_bucket` 随 `FieldSlab` 传播，汇点 `try_revoke` 必须原子校验前驱已结算、目标不在途执行（$`m \notin \text{sink\_active}`$）、目标仍未决与按桶围栏；
 - **双路径因果前驱屏障与游标导出**：执行路径与撤销结算路径均须校验 `seq - 1` 已结算后方可推进实体游标，且游标推进与关闭均返回 `EntityCursorRecord` 持久化复制；
 - **跨通道守恒并发配额**：`initial_member_nodes` 确定性划分 `[0, CMax)`，通过 `(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn` 与存活环确定性单接管方保证守恒与防活锁；
 - **不可绕过的 `fsync`-before-send 持久化顺序**：所有权移交、配额转出或围栏接管状态对外发包前，必须无条件经由 `StorageBackend::flush_and_sync()` 完成落盘同步，且段回收严格执行“写新段 -> 段 `fsync` -> 目录 `fsync` -> `unlink` 旧段 -> 目录 `fsync`”；

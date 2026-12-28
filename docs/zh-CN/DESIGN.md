@@ -108,7 +108,7 @@
 - 对于启用了热键合并（`coalescing_key != 0`）的实体，单调水位以一级切片记录 `CoalesceWatermarkRecord`（`SlabRecordType::CoalesceWatermark = 6`）携带于 `FieldSlab` 中，包含 `{entity_id, coalescing_key, max_coalesce_version, max_seq, max_task_id}`：
   - 吸收 `coalescing_key != 0` 的 `TaskRecord` 时自动投影/更新对应 `CoalesceWatermarkRecord`；直接吸收 `CoalesceWatermarkRecord` 时按 `(max_coalesce_version, max_seq, max_task_id)` 词典序取 $\max$，并覆盖同组内更低版本的未决 `(entity_id, old_seq)`；
   - 所有被覆盖的旧任务确定性转化为 `RevokeTombstoneRecord{reason = RevokeReason::SupersededByCoalesce, target_due_bucket = old_task.due_bucket, revoked_at_utc_ms = 0}`（强制 `revoked_at_utc_ms = 0` 使不同节点独立执行合并时产出字节完全一致的并结果）；
-  - **为何严格满足结合律 $(A \sqcup B) \sqcup C = A \sqcup (B \sqcup C)$**：设切片 $A$ 含低版本任务 $T_1$（`cv=1`），切片 $B$ 含同组高版本任务 $T_2$（`cv=2`），切片 $C$ 含针对 $T_2$ 的显式 `RevokeTombstone`。若切片不承载 `CoalesceWatermarkRecord`，$(A \sqcup B) \sqcup C$ 会先以 $T_2$ 覆盖 $T_1$ 再撤销 $T_2$（两者皆撤销），而 $A \sqcup (B \sqcup C)$ 在先算 $B \sqcup C$ 时撤销 $T_2$ 后会丢失 `cv=2` 水位导致 $T_1$ 仍存活，破坏结合律。由于 `FieldSlab` 显式携带并保留 `CoalesceWatermarkRecord(cv=2)`（显式撤销 $T_2$ 不抹除水位）且自动覆盖墓碑固定 `revoked_at_utc_ms = 0`，因此 $B \sqcup C$ 完整保留 `cv=2` 水位，$A \sqcup (B \sqcup C)$ 与 $(A \sqcup B) \sqcup C$ 对任意结合顺序均产生完全一致的终态；
+  - **为何严格满足结合律 $(A \sqcup B) \sqcup C = A \sqcup (B \sqcup C)$**：设切片 $A$ 含低版本任务 $T_1$（`cv=1`），切片 $B$ 含同组高版本任务 $T_2$（`cv=2`），切片 $C$ 含针对 $T_2$ 的显式 `RevokeTombstone`。若切片不承载 `CoalesceWatermarkRecord`，$`(A \sqcup B) \sqcup C`$ 会先以 $T_2$ 覆盖 $T_1$ 再撤销 $T_2$（两者皆撤销），而 $A \sqcup (B \sqcup C)$ 在先算 $B \sqcup C$ 时撤销 $T_2$ 后会丢失 `cv=2` 水位导致 $T_1$ 仍存活，破坏结合律。由于 `FieldSlab` 显式携带并保留 `CoalesceWatermarkRecord(cv=2)`（显式撤销 $T_2$ 不抹除水位）且自动覆盖墓碑固定 `revoked_at_utc_ms = 0`，因此 $B \sqcup C$ 完整保留 `cv=2` 水位，$`A \sqcup (B \sqcup C)`$ 与 $(A \sqcup B) \sqcup C$ 对任意结合顺序均产生完全一致的终态；
   - 自动覆盖墓碑随双路径因果前驱屏障按 `seq - 1 -> seq` 顺序经由 `SinkInterface::try_revoke` 结算并推高 `settled_seq`，从而**彻底消除旧序号被直接删除导致的因果游标死锁**；
   - 活跃的 `CoalesceWatermarkRecord` 随 `EntityCursorRecord` 关闭并在实体全部任务结算及保护期满后一并退休，并由 `StateField::export_snapshot_slab` 与 `active_coalesce_watermarks()` 导出，保证崩溃恢复、GC 残余重吸收与冷启动观察者快照不丢失合并水位。
 
@@ -121,7 +121,7 @@
   - **按槽原子认领与执行校验（Per-Slot Claim & Execution Guard）**：汇点原子跟踪每槽位 `(owner_node_id, slot_gen, in_flight_task)`；新所有者/接管方必须先调用 `try_claim_slot(slot_id, new_slot_gen, new_owner)`，仅在该单一槽位存在在途执行/租约时返回 `InFlightConflict` 等待该槽位结束（绝不全局停顿排空）。`try_execute` 强制校验调用者 `owner_node_id` 同时匹配槽位已认领 `owner_node_id` 与 `ballot_owner(permit_slot_gen)`，且 `permit_slot_gen == slot.slot_gen`。
   - **撤销路径在途执行保护（In-Flight Protection on Revocation）**：`try_revoke` 必须原子校验：
     1. 前驱已结算（`sink_settled_seq[entity_id] >= target_seq - 1`）；
-    2. 目标 `(entity_id, target_seq)` **不在当前在途执行集合中**（$m \notin \text{sink\_active}$）；
+    2. 目标 `(entity_id, target_seq)` **不在当前在途执行集合中**（$`m \notin \text{sink\_active}`$）；
     3. 目标仍处于 `Pending` 态；
     4. `fence.bucket_id == revoke.target_due_bucket > sink_gc_watermark` 且 `owner_gen >= sink_bucket_gen[bucket_id]`。
   - **游标持久化闭环**：本地 `EntityCursor` 仅能依据 `SinkInterface::try_execute` / `try_revoke` 确认后的结果推进；`StateField::record_settlement` 与 `close_entity` 返回更新后的 `EntityCursorRecord`，由调用方封装进 `FieldSlab` 持久化并复制，避免跨桶或崩溃恢复后游标回退导致死锁。
@@ -135,7 +135,7 @@
 
 ### 3.5 有界活跃实体游标生命周期
 
-实体游标表占用内存严格按活跃实体数量增长，空间复杂度为 **$O(|E_{\text{active}}|)$**（不宣称无条件 $O(1)$）。当上层显式关闭某实体（写入 `EntityCursor::closed = true` 并持久化复制）并经过保护期 `retire_after_utc_ms`、且确认该实体在活跃桶中已无未决记录后，方可安全退休该实体游标条目及其关联的 `CoalesceWatermarkRecord` 条目，从而将常驻内存控制在有界活跃集内。
+实体游标表占用内存严格按活跃实体数量增长，空间复杂度为 **$`O(|E_{\text{active}}|)`$**（不宣称无条件 $O(1)$）。当上层显式关闭某实体（写入 `EntityCursor::closed = true` 并持久化复制）并经过保护期 `retire_after_utc_ms`、且确认该实体在活跃桶中已无未决记录后，方可安全退休该实体游标条目及其关联的 `CoalesceWatermarkRecord` 条目，从而将常驻内存控制在有界活跃集内。
 
 ---
 
@@ -228,7 +228,7 @@
 1. **Bench 1 — `SIGKILL` 崩溃恢复与 `fsync`-before-send 一致性**：多进程随机注入 `SIGKILL`，验证 `SlabFileBackend` 尾部半帧截断与段中损坏硬报错、目录 `fsync` 保护的残余重吸收 `unlink`、任意序 $\sqcup$ 重建、`fsync`-before-send 无脑裂无双执行。
 2. **Bench 2 — 网络分区与单节点失效按桶/按槽围栏接管**：隔离单节点触发 `Suspect-Probe-Fence`，验证仅死节点槽位经 `try_claim_slot` 递增回收、单桶接管不误拒无关活跃桶、存活节点在途执行零停顿、跨代无条件 `known_seq` 合并与连续全局 GC 门禁无死锁。
 3. **Bench 3 — 热键突发与跨通道拥塞下的守恒配额与结合律热键合并**：混合即时流、延迟桶与 UTC 周期槽高压写入，验证下游并发严格 $\le C_{\max}$、无需求抖动活锁、乱序热键合并自动生成 `SupersededByCoalesce` 墓碑且因果游标零死锁。
-4. **Bench 4 — 有界时钟偏斜封口边界与在途执行/撤销竞态仲裁**：在 $|\Delta t| < \Delta_{\text{seal}}$ 条件下并发注入执行、显式撤销与热键覆盖撤销，验证 `Executed` / `Revoked` 严格互斥、撤销在途执行保护（$m \notin \text{sink\_active}$）生效、双路径因果前驱屏障零越序。
+4. **Bench 4 — 有界时钟偏斜封口边界与在途执行/撤销竞态仲裁**：在 $|\Delta t| < \Delta_{\text{seal}}$ 条件下并发注入执行、显式撤销与热键覆盖撤销，验证 `Executed` / `Revoked` 严格互斥、撤销在途执行保护（$`m \notin \text{sink\_active}`$）生效、双路径因果前驱屏障零越序。
 
 ### 6.3 显式非目标（Explicit Non-Goals）
 

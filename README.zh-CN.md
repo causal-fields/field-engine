@@ -17,7 +17,7 @@
 
 - **统一不可变 `FieldSlab`（v2）**：内存快照、磁盘追加段（`Near`/`Far` 双地平线）与对端 UDP 同步复用同一套端序安全 v2 二进制帧与单调并算子 $\sqcup$（全链路统一拒绝合法记录的 `BucketId == 0`），零 WAL 双写、零独立墓碑文件、零后台全量压实树。
 - **双后端零算法切换**：支持 `InMemoryBackend`（不可绕过的冷启动观察者保护、保留最新切片的有界封口段淘汰）与 `SlabFileBackend`（`.active` / `.slab` 32B `FSEL` 认证封口校验尾 + `O_EXCL` 目录预扫描防覆盖、macOS `F_FULLFSYNC` 严格失败 / Linux `fdatasync`、写盘失败回滚、目录 `fsync` 保护的残余重吸收 `unlink`、仅 `.active` 允许尾部半帧截断而 `.slab` 损坏与帧边界截断均硬报错、任意序 $\sqcup$ 崩溃恢复）。
-- **因果状态场与原生时间通道**：以 `(EntityId, SeqNo)` 为主索引统一承载即时因果流、有界时钟偏斜 1-based 延迟桶（`due_bucket`，$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`），通过严格并半格算子与结合律热键合并（60B `RevokeTombstoneRecord`、确定性闭包、GC 裁剪下仍保持水位等价与 `SupersededByCoalesce` 墓碑按序撤销）避免因果死锁，以 `confirmed_gc_watermark_` 阻断已回收旧桶复活并同步清理退休实体租约残留，并明确区分场内并半格收敛与下游线性一致汇点仲裁（`fence_bucket` 主动按桶围栏、按槽认领、异常安全 RAII 回滚与撤销/GC 在途执行保护）。
+- **因果状态场与原生时间通道**：以 `(EntityId, SeqNo)` 为主索引统一承载即时因果流、有界时钟偏斜 1-based 延迟桶（`due_bucket`，$`|\Delta t| < \Delta_{\text{seal}}`$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`），通过严格并半格算子与结合律热键合并（60B `RevokeTombstoneRecord`、确定性闭包、GC 裁剪下仍保持水位等价与 `SupersededByCoalesce` 墓碑按序撤销）避免因果死锁，以 `confirmed_gc_watermark_` 阻断已回收旧桶复活并同步清理退休实体租约残留，并明确区分场内并半格收敛与下游线性一致汇点仲裁（`fence_bucket` 主动按桶围栏、按槽认领、异常安全 RAII 回滚与撤销/GC 在途执行保护）。
 - **去中心化同步与守恒配额**：端序安全 88B UDP 帧 + 零填充覆盖的自包含 `HMAC-SHA256` + 跨 UDP/重连/未结算上报统一联动的 `boot_id` 1024-bit 防重放窗口、MTU 分片与有界重组表、不可绕过多态 `fsync`-before-send、强制冷启动 `ColdStartObserver` 与全量原子引导提升、Mass-1 所有权与 `+2` 迟滞再均衡、跨代无条件 `known_seq` 合并、`Suspect -> TakingOver -> confirm_peer_fenced()` 与 `cluster_members`/`peer_sealed_bucket > 0` 连续全局 GC 水位门禁，以及仅保留 `lease_id` 校验释放、已围栏对端需求拒收与 `LocalPermitTurn` 需求递减调度的跨通道守恒并发配额池 `CMax`。
 
 ## 目录结构
