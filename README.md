@@ -1,43 +1,52 @@
+**English** | [简体中文](README.zh-CN.md)
+
 # field-engine
 
-`field-engine` 是一个基于 C++20、零外部依赖的去中心化因果任务调度与守恒并发控制引擎原型。
+`field-engine` is a zero-external-dependency C++20 prototype engine for decentralized causal task scheduling and conserved concurrency control.
 
-> **当前阶段：`v0.1.0-alpha`（Stage 3 C++20 核心引擎 + Stage 4 单机多进程压测与三机跨架构/跨广域故障验证完成）**。
-> 核心 `.cpp` 模块与 12 组单元测试/性质/并发/回归测试在 macOS `arm64`（Apple Clang 21.0.0，Release / ASan+UBSan）与 Linux `x86_64`（G++ 11.4.0，Release / ASan+UBSan）均 12/12 通过、零编译告警；单机 Bench 1–4 与三机异构集群（macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`）真实 POSIX UDP / `SIGKILL` 故障验证全部通过，完整实测记录与边界披露见 [results/benchmarks.md](results/benchmarks.md)。
+> **Current stage: `v0.1.0-alpha` (Stage 3 C++20 core engine + Stage 4 single-host multi-process benchmarks and 3-host cross-architecture/WAN fault verification complete).**
+> All core `.cpp` modules and 12 unit/property/concurrency/regression test suites pass 12/12 with zero compiler warnings on both macOS `arm64` (Apple Clang 21.0.0, Release / ASan+UBSan) and Linux `x86_64` (G++ 11.4.0, Release / ASan+UBSan). Single-host Bench 1–4 and 3-host heterogeneous cluster (macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`) real POSIX UDP / `SIGKILL` fault verification all pass. See [results/benchmarks.md](results/benchmarks.md) for full measured records and boundary disclosures.
 
-## 仓库约束与架构文档
+## Repository Rules & Architecture Documentation
 
-- 工程与文档规范：[AGENTS.md](AGENTS.md)（文档诚实边界、领域无关原则、防跑偏/防退化约束、2 轮硬修上限与隐私红线）
-- 详细架构规约：[DESIGN.md](DESIGN.md)（统一 `FieldSlab` 帧格式、双存储后端、因果与时间通道、UDP 分片同步与守恒配额场）
-- 基准与多机实测报告：[results/benchmarks.md](results/benchmarks.md)（证据等级 3/4 实测数据、跨架构三机故障注入记录与局限披露）
+- Engineering & documentation rules: [AGENTS.md](AGENTS.md) (documentation honesty boundaries, domain-agnostic principles, anti-drift/anti-regression constraints, 2-round hard-fix cap, and privacy redlines)
+- Detailed architecture specification: [DESIGN.md](DESIGN.md) (unified `FieldSlab` frame format, dual storage backends, causal and time channels, fragmented UDP sync, and conserved permit field)
+- Benchmark & multi-host verification report: [results/benchmarks.md](results/benchmarks.md) (Evidence Tier 3/4 measured data, cross-architecture 3-host fault-injection records, and limitation disclosures)
 
-## 核心设计摘要
+## Core Design Summary
 
-- **统一不可变 `FieldSlab`（v2）**：内存快照、磁盘追加段（`Near`/`Far` 双地平线）与对端 UDP 同步复用同一套端序安全 v2 二进制帧与单调并算子 $\sqcup$（全链路统一拒绝合法记录的 `BucketId == 0`），零 WAL 双写、零独立墓碑文件、零后台全量压实树。
-- **双后端零算法切换**：支持 `InMemoryBackend`（不可绕过的冷启动观察者保护、保留最新切片的有界封口段淘汰）与 `SlabFileBackend`（`.active` / `.slab` 32B `FSEL` 认证封口校验尾 + `O_EXCL` 目录预扫描防覆盖、macOS `F_FULLFSYNC` 严格失败 / Linux `fdatasync`、写盘失败回滚、目录 `fsync` 保护的残余重吸收 `unlink`、仅 `.active` 允许尾部半帧截断而 `.slab` 损坏与帧边界截断均硬报错、任意序 $\sqcup$ 崩溃恢复）。
-- **因果状态场与原生时间通道**：以 `(EntityId, SeqNo)` 为主索引统一承载即时因果流、有界时钟偏斜 1-based 延迟桶（`due_bucket`，$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`），通过严格并半格算子与结合律热键合并（60B `RevokeTombstoneRecord`、确定性闭包、GC 裁剪下仍保持水位等价与 `SupersededByCoalesce` 墓碑按序撤销）避免因果死锁，以 `confirmed_gc_watermark_` 阻断已回收旧桶复活并同步清理退休实体租约残留，并明确区分场内并半格收敛与下游线性一致汇点仲裁（`fence_bucket` 主动按桶围栏、按槽认领、异常安全 RAII 回滚与撤销/GC 在途执行保护）。
-- **去中心化同步与守恒配额**：端序安全 88B UDP 帧 + 零填充覆盖的自包含 `HMAC-SHA256` + 跨 UDP/重连/未结算上报统一联动的 `boot_id` 1024-bit 防重放窗口、MTU 分片与有界重组表、不可绕过多态 `fsync`-before-send、强制冷启动 `ColdStartObserver` 与全量原子引导提升、Mass-1 所有权与 `+2` 迟滞再均衡、跨代无条件 `known_seq` 合并、`Suspect -> TakingOver -> confirm_peer_fenced()` 与 `cluster_members`/`peer_sealed_bucket > 0` 连续全局 GC 水位门禁，以及仅保留 `lease_id` 校验释放、已围栏对端需求拒收与 `LocalPermitTurn` 需求递减调度的跨通道守恒并发配额池 `CMax`。
+- **Unified Immutable `FieldSlab` (v2)**: In-memory snapshots, append-only disk segments (`Near`/`Far` dual horizons), and peer UDP synchronization reuse the same endian-safe v2 binary frame format and monotone join operator $\sqcup$ (uniformly rejecting `BucketId == 0` for valid records end-to-end), with zero WAL dual-write, zero separate tombstone files, and zero background full compaction trees.
+- **Dual Backends with Zero Algorithm Changes**: Supports `InMemoryBackend` (unbypassable cold-start observer guard and bounded sealed-segment eviction preserving the newest slabs) and `SlabFileBackend` (`.active` / `.slab` 32B `FSEL` authenticated seal footer + `O_EXCL` directory pre-scan preventing overwrites, strict-failure macOS `F_FULLFSYNC` / Linux `fdatasync`, write-failure rollback, directory-`fsync`-protected residual reabsorption `unlink`, torn-tail truncation permitted only on `.active` while `.slab` corruption and frame-boundary truncation hard-fail, and arbitrary-order $\sqcup$ crash recovery).
+- **Causal State Field & Native Time Channels**: Keyed primarily by `(EntityId, SeqNo)` to uniformly carry immediate causal streams, bounded-clock-skew 1-based delayed buckets (`due_bucket`, $|\Delta t| < \Delta_{\text{seal}}$), and DST-free pure-UTC periodic slots (`sched:<job_id>:<utc_slot_ts>`). Avoids causal deadlock via strict join-semilattice operators and associative hot-key coalescing (60B `RevokeTombstoneRecord`, deterministic closure, watermark-equivalent projection under GC pruning, and ordered revocation of `SupersededByCoalesce` tombstones), blocks pruned-bucket resurrection via `confirmed_gc_watermark_` while cleaning up retired entity lease remnants, and explicitly separates in-field semilattice convergence from downstream linearizable sink arbitration (`fence_bucket` proactive per-bucket fencing, per-slot claiming, exception-safe RAII rollback, and in-flight execution protection on revocation/GC).
+- **Decentralized Synchronization & Conserved Permits**: Endian-safe 88B UDP frames + zero-filled-coverage self-contained `HMAC-SHA256` + `boot_id` 1024-bit anti-replay window unified across UDP, reconnect, and unsettled-bound reports, MTU fragmentation with bounded reassembly table, unbypassable polymorphic `fsync`-before-send, mandatory `ColdStartObserver` with full atomic bootstrap promotion, Mass-1 ownership with `+2` hysteresis rebalancing, unconditional cross-generation `known_seq` merging, `Suspect -> TakingOver -> confirm_peer_fenced()` and `cluster_members`/`peer_sealed_bucket > 0` contiguous global GC watermark gating, plus cross-channel conserved concurrency permit pool `CMax` featuring `lease_id`-verified release, demand rejection for fenced peers, and `LocalPermitTurn` demand-decrement scheduling.
 
-## 目录结构
+## Directory Layout
 
 ```text
 field-engine/
-├── AGENTS.md                           # 仓库规范、防跑偏与防退化约束
-├── DESIGN.md                           # C++20 架构规约与验证基准规划
-├── README.md                           # 本文件
-├── CMakeLists.txt                      # CMake 3.16+ C++20 构建配置（支持 ASan/UBSan）
-├── Makefile                            # 零依赖极简 Makefile（支持 g++ / clang++，隔离构建目录）
+├── AGENTS.md                           # Repository rules, anti-drift & anti-regression constraints
+├── DESIGN.md                           # C++20 architecture specification & verification benchmark plan
+├── README.md                           # This file (English)
+├── README.zh-CN.md                     # Simplified Chinese README translation
+├── CMakeLists.txt                      # CMake 3.16+ C++20 build configuration (supports ASan/UBSan)
+├── Makefile                            # Zero-dependency minimal Makefile (g++ / clang++, isolated build dirs)
 ├── .gitignore
+├── docs/
+│   └── zh-CN/                          # Simplified Chinese documentation translations
+│       ├── AGENTS.md
+│       ├── DESIGN.md
+│       └── results/
+│           └── benchmarks.md
 ├── include/
 │   └── field_engine/
-│       ├── types.hpp                   # 基础标量类型、节点互斥选票编码与溢出检查、主键与状态码
-│       ├── crypto_crc.hpp              # 自包含 C++20 CRC32C 与 HMAC-SHA256 接口
-│       ├── field_slab.hpp              # 统一不可变 FieldSlab 二进制头、6 类记录与并算子声明
-│       ├── storage_backend.hpp         # StorageBackend 抽象与 InMemory/SlabFile 后端声明
-│       ├── state_field.hpp             # 因果状态场、结合律热键合并、周期槽、GC 水位与双路径屏障
-│       ├── permit_field.hpp            # 守恒配额场、全序通量账本、需求调度与确定性单接管围栏
-│       ├── sync_protocol.hpp           # 88B UDP+HMAC 帧、1024-bit 防重放、分片重组与 GC 门禁
-│       └── sink_interface.hpp          # 按桶围栏、按槽认领与撤销/GC 在途保护的线性一致汇点接口
+│       ├── types.hpp                   # Core scalar types, node-disjoint ballot encoding & overflow checks, keys & status codes
+│       ├── crypto_crc.hpp              # Self-contained C++20 CRC32C and HMAC-SHA256 interfaces
+│       ├── field_slab.hpp              # Unified immutable FieldSlab binary header, 6 record types & join operator declarations
+│       ├── storage_backend.hpp         # StorageBackend abstraction and InMemory/SlabFile backend declarations
+│       ├── state_field.hpp             # Causal state field, associative hot-key coalescing, periodic slots, GC watermark & dual-path barrier
+│       ├── permit_field.hpp            # Conserved permit field, totally ordered flux ledger, demand scheduling & deterministic single-takeover fencing
+│       ├── sync_protocol.hpp           # 88B UDP+HMAC frames, 1024-bit anti-replay, fragmentation/reassembly & GC gating
+│       └── sink_interface.hpp          # Linearizable sink interface with per-bucket fencing, per-slot claiming & revoke/GC in-flight protection
 ├── src/
 │   ├── CMakeLists.txt
 │   ├── crypto_crc.cpp
@@ -49,23 +58,23 @@ field-engine/
 │   └── sink_interface.cpp
 ├── tests/
 │   ├── CMakeLists.txt
-│   └── test_field_engine.cpp           # 12 组单元、并半格性质、并发、EFBIG 回滚、FSEL 封口校验与 3 节点 E2E 回归测试
+│   └── test_field_engine.cpp           # 12 unit, semilattice property, concurrency, EFBIG rollback, FSEL seal check & 3-node E2E regression tests
 ├── benchmarks/
 │   ├── CMakeLists.txt
-│   ├── field_engine_node.cpp           # 独立 OS 进程节点（真实 POSIX UDP 同步 + 共享 TCP LinearizableSink 服务）
-│   └── bench_field_engine.cpp          # Bench 1–4 综合吞吐、地平线 GC、并发竞态与本地 3 进程故障集群驱动
+│   ├── field_engine_node.cpp           # Standalone OS process node (real POSIX UDP sync + shared TCP LinearizableSink service)
+│   └── bench_field_engine.cpp          # Bench 1–4 throughput, horizon GC, concurrency race & local 3-process fault cluster driver
 └── results/
-    └── benchmarks.md                   # 脱敏实测报告（单机 Bench 1–4 + 三机跨架构/跨广域故障验证）
+    └── benchmarks.md                   # Sanitized benchmark report (single-host Bench 1–4 + 3-host cross-arch/WAN fault verification)
 ```
 
-## 跨平台与零依赖构建
+## Cross-Platform & Zero-Dependency Build
 
-目标平台与编译器（仅依赖 C++20 STL + POSIX API，无 OpenSSL/Boost 等外部库）：
+Target platforms and compilers (depends only on C++20 STL + POSIX API; no external libraries such as OpenSSL or Boost):
 
-- macOS：`arm64`，Apple Clang 21+，`F_FULLFSYNC`
-- Linux：`x86_64`，GCC 11.4+ / Clang，`fdatasync`
+- macOS: `arm64`, Apple Clang 21+, `F_FULLFSYNC`
+- Linux: `x86_64`, GCC 11.4+ / Clang, `fdatasync`
 
-### 方式一：CMake
+### Option 1: CMake
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
@@ -73,35 +82,35 @@ cmake --build build -j
 ctest --test-dir build --output-on-failure
 ./build/benchmarks/field_engine_bench --bench all
 
-# 启用 AddressSanitizer 与 UndefinedBehaviorSanitizer
+# Enable AddressSanitizer and UndefinedBehaviorSanitizer
 cmake -S . -B build-san -DCMAKE_BUILD_TYPE=Debug -DFIELD_ENGINE_SANITIZERS=ON
 cmake --build build-san -j
 ctest --test-dir build-san --output-on-failure
 ```
 
-### 方式二：零依赖 Makefile（适用于仅有 g++/clang++ 与 make 的环境）
+### Option 2: Zero-Dependency Makefile (for environments with only g++/clang++ and make)
 
 ```bash
-# 默认 clang++（macOS Apple Clang），Linux 可显式切换 CXX=g++
+# Default clang++ (macOS Apple Clang); on Linux, switch explicitly with CXX=g++
 make all && make test && make asan-test && make bench
 make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test && make CXX=g++ bench
 ```
 
-## 验证状态（证据等级 3 / 4）
+## Verification Status (Evidence Tier 3 / 4)
 
-完整原始指标、复现命令与测试边界见 [results/benchmarks.md](results/benchmarks.md)。
+See [results/benchmarks.md](results/benchmarks.md) for full raw metrics, reproduction commands, and test boundaries.
 
-| 验证项 | 证据等级 | 当前状态 | 关键实测摘要 |
+| Verification Item | Evidence Tier | Status | Key Measured Summary |
 | --- | --- | --- | --- |
-| 单元测试、性质测试与 `ASan`/`UBSan` | Tier 3 | **已通过（12/12）** | macOS `arm64`（Apple Clang 21.0.0）与 Linux `x86_64`（G++ 11.4.0）Release / ASan+UBSan 全通过、零告警 |
-| Bench 1：统一 `FieldSlab` 存储与热键合并 | Tier 4 | **已通过** | `InMemory` 2.96M / 2.00M rec/s；`SlabFile`（含刷盘）25.5k / 32.9k rec/s；热键合并 5,000 -> 50 胜出、4,950 撤销 |
-| Bench 2：Near/Far 隔离、残余重吸收与 GC | Tier 4 | **已通过** | `unlink` 11 个 Near 段、1 个 Far 段无损、释放 80.2% 磁盘空间、恢复 40 存活任务、0 旧桶复活 |
-| Bench 3：并发执行 vs 撤销竞态与围栏 | Tier 4 | **已通过** | 2,000 任务 677k / 516k ops/s；双终态 0、重复执行 0、200 次过期代际全拒、配额 16/16 守恒 |
-| Bench 4：单机 3 进程真实 UDP 故障集群 | Tier 4 | **已通过** | 稳态（180/180）、`SIGKILL` 磁盘恢复（144/144）、内存观察者+15%丢包（120/120）全通过，停机后强制校验独立终态审计与 `SETTLED_KEYS` 精确一致，零安全违例 |
-| 三机跨架构/跨广域异构故障集群（3H-A/B/C） | Tier 4 | **已通过** | macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`（`--mtu 1200` 分片重组），3H-A（180/180）、3H-B Linux `SIGKILL` 磁盘恢复（144/144，恢复 10 片，幂等拦截 5 次崩溃重放）、3H-C WAN 内存观察者+10%丢包（120/120，真实拦截 2 次过早写入、27 ms 完成完整 7 项快照校验引导），全场景停机后终态 `STATS` + `SETTLED_KEYS` 精确匹配、0 双终态 / 0 重复执行 / 0 HMAC 失败 / 16/16 配额守恒 |
+| Unit tests, property tests & `ASan`/`UBSan` | Tier 3 | **PASS (12/12)** | macOS `arm64` (Apple Clang 21.0.0) & Linux `x86_64` (G++ 11.4.0) Release / ASan+UBSan all pass, zero warnings |
+| Bench 1: Unified `FieldSlab` storage & hot-key coalescing | Tier 4 | **PASS** | `InMemory` 2.96M / 2.00M rec/s; `SlabFile` (with flush) 25.5k / 32.9k rec/s; hot-key coalescing 5,000 -> 50 winners, 4,950 revoked |
+| Bench 2: Near/Far isolation, residual reabsorption & GC | Tier 4 | **PASS** | `unlink` 11 Near segments, 1 Far segment intact, 80.2% disk space reclaimed, 40 live tasks recovered, 0 pruned-bucket resurrections |
+| Bench 3: Concurrent execution vs. revocation race & fencing | Tier 4 | **PASS** | 2,000 tasks at 677k / 516k ops/s; 0 dual outcomes, 0 duplicate executions, 200 stale generations all rejected, 16/16 permits conserved |
+| Bench 4: Single-host 3-process real UDP fault cluster | Tier 4 | **PASS** | Steady state (180/180), `SIGKILL` disk recovery (144/144), in-memory observer + 15% packet loss (120/120) all pass; mandatory post-shutdown terminal audit & exact `SETTLED_KEYS` match, zero safety violations |
+| 3-host cross-architecture / WAN heterogeneous fault cluster (3H-A/B/C) | Tier 4 | **PASS** | macOS `arm64` + Linux `x86_64` + WAN macOS `arm64` (`--mtu 1200` fragmentation/reassembly): 3H-A (180/180), 3H-B Linux `SIGKILL` disk recovery (144/144, 10 slabs recovered, 5 crash replays idempotently rejected), 3H-C WAN in-memory observer + 10% packet loss (120/120, 2 premature writes blocked, 27 ms full 7-component verified bootstrap); exact post-shutdown terminal `STATS` + `SETTLED_KEYS` match across all scenarios, 0 dual outcomes / 0 duplicate executions / 0 HMAC failures / 16/16 permits conserved |
 
-## 显式非目标
+## Explicit Non-Goals
 
-- 不宣称替代任何现有消息中间件、定时调度框架、时序数据库或强一致协调服务；
-- v0.1 不包含 Web 界面、多协议代理层、本地时区/夏令时 Cron 解析或动态脚本运行时；
-- 缺乏线性一致下游汇点或超出有界时钟偏斜假设时，不提供越界安全承诺。
+- Makes no claim to replace any existing message middleware, cron/scheduling framework, time-series database, or strongly consistent coordination service.
+- v0.1 does not include a Web UI, multi-protocol proxy layer, local-timezone/DST cron parser, or dynamic scripting runtime.
+- Makes no out-of-bounds safety guarantees when a linearizable downstream sink is absent or when the bounded clock-skew assumption is violated.

@@ -1,85 +1,87 @@
-# 仓库工程规范与约束
+**English** | [简体中文](docs/zh-CN/AGENTS.md)
 
-本文件约束 `field-engine` 仓库内的全部架构设计、C++20 实现、测试脚本、多进程基准与技术文档。
+# Repository Engineering Rules & Constraints
 
-## 1. 文档诚实与表述边界
+This document governs all architectural designs, C++20 implementations, test scripts, multi-process benchmarks, and technical documentation within the `field-engine` repository.
 
-- **禁止产品替代宣称**：严禁撰写任何“替代特定商业/开源消息中间件、定时调度系统、时序数据库或协调服务”的宣传性对比、替代口径或泛化外推；文档只如实陈述本引擎的数据结构、协议机制、前置假设、实测范围与已知局限。
-- **克制的分布式系统工程术语**：严禁概念偷换，包括但不限于：
-  - 不得将需要线性一致下游仲裁才能成立的互斥终态（`Executed` vs `Revoked`）误称为“纯并半格收敛”；
-  - 不得将受活跃实体规模约束的实体游标开销（$O(|E_{\text{active}}|)$）简写为无条件 $O(1)$；
-  - 不得将单机回环或受控多进程基准结论外推为跨地域生产级 SLA。
-- **如实披露前置条件与局限**：所有前置依赖（线性一致下游汇点、有界时钟偏斜窗口 $|\Delta t| < \Delta_{\text{seal}}$、纯 UTC 单调时间基准、存储持久化与目录 `fsync` 顺序）与已知退化边界，必须在 `DESIGN.md` 与 `README.md` 显著位置集中说明。
-- **未执行项明确标注**：尚未编写或尚未运行的测试、Sanitizer 检验与多进程基准，必须显式标注为“规划中 / 尚未执行”，严禁预填估算数据。
+## 1. Documentation Honesty & Claim Boundaries
 
-## 2. 领域无关（Domain-Agnostic）约束
+- **No product-replacement claims**: Promotional comparisons, replacement claims, or sweeping extrapolations asserting that this engine "replaces any specific commercial/open-source message middleware, scheduling system, time-series database, or coordination service" are strictly prohibited. Documentation may only state the engine's actual data structures, protocol mechanisms, preconditions, measured scope, and known limitations.
+- **Disciplined distributed-systems terminology**: Concept conflation is strictly prohibited, including but not limited to:
+  - Never describe mutually exclusive terminal outcomes (`Executed` vs. `Revoked`), which require downstream linearizable arbitration, as "pure join-semilattice convergence";
+  - Never abbreviate entity-cursor memory cost bounded by the active entity set ($O(|E_{\text{active}}|)$) as unconditional $O(1)$;
+  - Never extrapolate single-host loopback or controlled multi-process benchmark results into geo-distributed production SLAs.
+- **Explicit disclosure of preconditions and limitations**: All preconditions (linearizable downstream sink, bounded clock-skew window $|\Delta t| < \Delta_{\text{seal}}$, pure-UTC monotonic time base, storage durability and directory `fsync` ordering) and known degradation boundaries must be centrally and prominently documented in `DESIGN.md` and `README.md`.
+- **Explicit marking of unexecuted items**: Any tests, Sanitizer checks, or multi-process benchmarks that have not yet been written or executed must be explicitly labeled as "planned / not yet executed". Pre-filling estimated numbers is strictly prohibited.
 
-- 全部核心代码、协议字段、头文件注释、测试用例与架构文档必须严格保持领域无关，统一采用通用分布式系统术语：
-  - `entity_id`、`seq`、`task_id`、`coalescing_key`、`due_bucket`、`bucket_id`
-  - `RevokeTombstone`（单调撤销墓碑）、`EntityCursor`（实体因果游标）、`FieldSlab`（不可变场切片）
-  - `permit`、`permit_slot_id`、`slot_gen`、`slot_handoff_seq`、`LocalPermitTurn`
-  - `utc_slot_ts`、`clock_skew_seal_ms`、`sender_boot_id`
-  - `linearizable sink`（线性一致下游仲裁汇点）
-- 严禁与特定垂直行业或交易业务流程强关联；全部示例与基准均以抽象实体因果序列、离散时间桶调度与守恒并发配额建模。
+## 2. Domain-Agnostic Constraint
 
-## 3. 证据等级与先验后写原则
+- All core code, protocol fields, header comments, test cases, and architecture documents must remain strictly domain-agnostic, consistently using generic distributed-systems terminology:
+  - `entity_id`, `seq`, `task_id`, `coalescing_key`, `due_bucket`, `bucket_id`
+  - `RevokeTombstone` (monotone revocation tombstone), `EntityCursor` (entity causal cursor), `FieldSlab` (immutable field slab)
+  - `permit`, `permit_slot_id`, `slot_gen`, `slot_handoff_seq`, `LocalPermitTurn`
+  - `utc_slot_ts`, `clock_skew_seal_ms`, `sender_boot_id`
+  - `linearizable sink` (linearizable downstream arbitration sink)
+- Tight coupling to specific vertical industries or transactional business workflows is strictly prohibited; all examples and benchmarks must be modeled using abstract entity causal sequences, discrete time-bucket scheduling, and conserved concurrency permits.
 
-严格区分以下四类证据等级，严禁混写或越级宣称：
+## 3. Evidence Tiers & Verify-Before-Writing Principle
 
-1. **协议设计与代数性质推导**：基于数据结构定义、偏序并半格性质与并发状态机的静态分析；
-2. **关联形式化验证参考**：引用外部形式化规约的有界模型检验结论时，须明确标明其有界边界与前置假设，不得宣称已对 C++20 实现完成机器校验的精化证明；
-3. **单元测试与 Sanitizer 验证**：在标准编译器下通过单元测试及 `ASan`/`UBSan` 内存与未定义行为检查；
-4. **多进程真实故障基准实测**：独立 OS 进程、真实磁盘落盘与真实进程崩溃/网络故障注入下的实测日志。
+Strictly distinguish the following four evidence tiers; mixing or overstating tiers is prohibited:
 
-所有测试通过数、Sanitizer 状态、延迟分位、吞吐、故障恢复耗时与校验摘要，必须先在目标环境真实执行并留存原始记录后再写入文档。
+1. **Protocol Design & Algebraic Property Derivation**: Static analysis based on data-structure definitions, partial-order join-semilattice properties, and concurrent state machines.
+2. **Related Formal-Verification References**: When citing bounded model-checking conclusions from external formal specifications, explicitly state their finite bounds and preconditions; never claim a machine-checked refinement proof for the C++20 implementation.
+3. **Unit Tests & Sanitizer Verification**: Passing unit tests together with `ASan`/`UBSan` memory and undefined-behavior checks under standard compilers.
+4. **Multi-Process Real-Fault Benchmark Measurements**: Recorded logs from standalone OS processes, real disk persistence, and real process-crash / network-fault injection.
 
-## 4. 防跑偏与防退化硬约束（Anti-Drift & Anti-Regression）
+All test pass counts, Sanitizer statuses, latency percentiles, throughputs, fault-recovery times, and verification digests must be genuinely executed in the target environment with raw logs retained before being written into documentation.
 
-### 4.1 统一不可变状态原语（Unified `FieldSlab`）
+## 4. Anti-Drift & Anti-Regression Hard Constraints
 
-- 内存快照、磁盘追加段文件与对端 UDP 网络同步必须共享同一套不可变二进制 `FieldSlab` 帧格式，且所有状态吸收与崩溃恢复均通过同一个幂等、交换、结合的单调并算子 $\sqcup$ 完成。
-- **严禁架构退化为**：独立 WAL 日志 + 独立冷时间桶归档器 + 独立墓碑存储文件 + 后台全量 LSM/B-Tree 压实树的多套割裂状态机。
-- 存储后端（`InMemoryBackend` 与 `SlabFileBackend`）必须可在零核心算法修改的前提下切换；恢复阶段必须严格区分活跃段尾部半帧（截断至最后一个合法切片边界）与段中校验/长度损坏（返回硬错误 `Corruption`，严禁静默跳过）。
+### 4.1 Unified Immutable State Primitive (Unified `FieldSlab`)
 
-### 4.2 严禁中心化与全局停顿锁
+- In-memory snapshots, append-only disk segment files, and peer UDP network synchronization must share the exact same immutable binary `FieldSlab` frame format, and all state absorption and crash recovery must execute through the same idempotent, commutative, associative monotone join operator $\sqcup$.
+- **Architectural regression is strictly prohibited**: Never degenerate into fragmented state machines consisting of a separate WAL + separate cold time-bucket archiver + separate tombstone storage files + background full LSM/B-Tree compaction trees.
+- Storage backends (`InMemoryBackend` and `SlabFileBackend`) must be interchangeable with zero changes to core algorithms. During recovery, torn-tail frames on active segments (truncated back to the last valid slab boundary) must be strictly distinguished from mid-segment checksum/length corruption (must return hard error `StatusCode::Corruption`; silent skipping is strictly prohibited).
 
-- 严禁偷偷引入中心化主调度器、全局分布式锁表、单一全局代际锁或全集群 Stop-The-World（STW）排空锁。
-- 下游汇点必须实施**按桶所有权围栏**（`sink_bucket_gen[bucket_id]`）与**按槽位原子认领**（`try_claim_slot(slot_id, new_slot_gen, new_owner)`），仅等待受影响单一槽位的在途执行/租约，严禁通过全局清空或冻结存活节点在途任务来换取实现简便。
+### 4.2 No Centralization & No Global Stop-The-World Locks
 
-### 4.3 核心场语义不可静默削弱
+- Never silently introduce a centralized master scheduler, global distributed lock table, single global generation lock, or cluster-wide Stop-The-World (STW) drain lock.
+- Downstream sinks must enforce **per-bucket ownership fencing** (`sink_bucket_gen[bucket_id]`) and **per-slot atomic claiming** (`try_claim_slot(slot_id, new_slot_gen, new_owner)`), waiting only on in-flight execution/leases of the single affected slot; never trade correctness or availability for implementation convenience by globally draining or freezing in-flight tasks on live nodes.
 
-后续实现与重构必须完整保留以下原生场语义，不得为局部便利静默阉割：
+### 4.3 Core Field Semantics Must Not Be Silently Weakened
 
-- **节点互斥严格全序选票**：`EpochGen` 与 `SlotGen` 统一编码为 `(round << 16) | owner_node_id`，彻底消除同代平局；
-- **结合律活跃窗口热键合并**：以 `(EntityId, SeqNo)` 为主索引，按 `(entity_id, coalescing_key)` 单调水位确定性将被覆盖旧序号转为 `RevokeTombstone(SupersededByCoalesce)` 经汇点按序撤销结算，严禁直接删旧记录导致因果死锁；
-- **单调撤销与在途保护**：`RevokeTombstone` 携带 `target_due_bucket` 随 `FieldSlab` 传播，汇点 `try_revoke` 必须原子校验前驱已结算、目标不在途执行（$m \notin \text{sink\_active}$）、目标仍未决与按桶围栏；
-- **双路径因果前驱屏障与游标导出**：执行路径与撤销结算路径均须校验 `seq - 1` 已结算后方可推进实体游标，且游标推进与关闭均返回 `EntityCursorRecord` 持久化复制；
-- **跨通道守恒并发配额**：`initial_member_nodes` 确定性划分 `[0, CMax)`，通过 `(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn` 与存活环确定性单接管方保证守恒与防活锁；
-- **不可绕过的 `fsync`-before-send 持久化顺序**：所有权移交、配额转出或围栏接管状态对外发包前，必须无条件经由 `StorageBackend::flush_and_sync()` 完成落盘同步，且段回收严格执行“写新段 -> 段 `fsync` -> 目录 `fsync` -> `unlink` 旧段 -> 目录 `fsync`”；
-- **跨代无条件 `known_seq` 合并、连续全局 GC 与安全恢复剪枝**：`OwnershipLeaseRecord` 合并必须跨全部代际对 `known_seq` 无条件取 $\max$；全局 GC 水位仅跨全部未围栏对端连续推进；恢复剪枝严禁使用无关对端本地水位裁剪本地未结算记录；
-- **不可绕过的冷启动观察者保护**：无本地持久态节点冷重启时，必须先以观察者模式吸收经校验的 `known_seq`、活跃游标、桶租约与配额通量账本后方可参与写入；全新空集群启动须通过显式 `bootstrap_initial_cluster()` 路径。
+Subsequent implementations and refactors must fully preserve the following native field semantics and must never silently strip them for local convenience:
 
-### 4.4 纯 UTC 单调时间与有界时钟偏斜封口
+- **Node-disjoint strictly totally ordered ballots**: `EpochGen` and `SlotGen` are uniformly encoded as `(round << 16) | owner_node_id`, completely eliminating same-generation ties.
+- **Associative active-window hot-key coalescing**: Keyed primarily by `(EntityId, SeqNo)`, using a monotone watermark per `(entity_id, coalescing_key)` to deterministically convert superseded older sequence numbers into `RevokeTombstone(SupersededByCoalesce)` settled in order through the sink; directly deleting older records (which causes causal cursor deadlock) is strictly prohibited.
+- **Monotone revocation & in-flight protection**: `RevokeTombstone` carries `target_due_bucket` and propagates inside `FieldSlab`; sink `try_revoke` must atomically verify that the predecessor is settled, the target is not executing in flight ($m \notin \text{sink\_active}$), the target is still pending, and per-bucket fencing holds.
+- **Dual-path causal predecessor barrier & cursor export**: Both the execution path and the revocation-settlement path must verify that `seq - 1` is settled before advancing the entity cursor, and both cursor advancement and entity closure must return an `EntityCursorRecord` for durable persistence and replication.
+- **Cross-channel conserved concurrency permits**: `initial_member_nodes` deterministically partitions `[0, CMax)`, preserving conservation and preventing livelock via `(slot_gen, slot_handoff_seq)` totally ordered flux, `LocalPermitTurn`, and deterministic single-takeover selection on the live ring.
+- **Unbypassable `fsync`-before-send persistence ordering**: Before transmitting ownership handoff, permit transfer, or fence takeover state over the network, state must unconditionally be persisted and synced via `StorageBackend::flush_and_sync()`. Segment reclamation must strictly follow: write new segment -> segment `fsync` -> directory `fsync` -> `unlink` old segment -> directory `fsync`.
+- **Unconditional cross-generation `known_seq` merging, contiguous global GC & safe recovery pruning**: Merging `OwnershipLeaseRecord` must take the unconditional per-entity $\max$ of `known_seq` across all generations; the global GC watermark may only advance contiguously across all non-fenced peers; recovery pruning must never use an unrelated peer's local watermark to prune local unsettled records.
+- **Unbypassable cold-start observer protection**: A node cold-restarting without local durable state must enter observer mode first and absorb verified `known_seq`, active cursors, bucket leases, and the permit flux ledger before participating in writes; bootstrapping a brand-new empty cluster must go through the explicit `bootstrap_initial_cluster()` path.
 
-- 所有原生延迟桶（`due_bucket`）与周期槽（`sched:<job_id>:<utc_slot_ts>`）统一采用无夏令时歧义的纯 UTC 整数毫秒时间戳（`int64_t`），严禁依赖本地时区或含夏令时跳变的墙钟解析。
-- 延迟桶触发严格执行有界时钟偏斜封口边界（`bucket_end_utc_ms + clock_skew_seal_ms`）；不在协议层引入范围外的任意年份区间或固定天数硬编码预设。
+### 4.4 Pure-UTC Monotonic Time & Bounded Clock-Skew Sealing
 
-### 4.5 硬修轮次上限（防越修越偏/退化）
+- All native delayed buckets (`due_bucket`) and periodic slots (`sched:<job_id>:<utc_slot_ts>`) must uniformly use DST-free pure-UTC integer millisecond timestamps (`int64_t`); dependence on local timezones or DST-jumping wall-clock parsing is strictly prohibited.
+- Delayed-bucket triggering must strictly enforce the bounded clock-skew seal boundary (`bucket_end_utc_ms + clock_skew_seal_ms`); do not introduce out-of-scope arbitrary year ranges or hardcoded fixed-day presets in the protocol layer.
 
-- 同一问题、同一阶段或同一轮对抗核验发现的缺陷，连续硬修**最多不超过 2 轮**。
-- 若 2 轮硬修内仍无法以最小变更范围干净闭环，必须立即停止继续叠加补丁，如实记录最小复现反例、根因假设或受阻原因并冻结现状，严禁多轮堆叠临时补丁导致核心不变量或架构退化。
+### 4.5 Hard-Fix Round Cap (Anti-Drift / Anti-Degradation)
 
-### 4.6 零外部依赖与跨平台约束
+- Consecutive hard-fix passes for the same defect, stage, or adversarial verification round must **not exceed 2 rounds**.
+- If a clean, minimal-scope closure cannot be achieved within 2 hard-fix rounds, stop stacking patches immediately, faithfully record the minimal reproducible counterexample, root-cause hypothesis, or blocker, and freeze the current state; stacking ad-hoc patches across multiple rounds that degrade core invariants or architecture is strictly prohibited.
 
-- 核心引擎严格限定仅使用 C++20 标准库与标准 POSIX 文件/套接字 API，同时支持 macOS（Apple clang 21, `arm64`, `F_FULLFSYNC`）与 Linux（GCC 11.4+, `x86_64`, `fdatasync`）。
-- `CRC32C` 与 `HMAC-SHA256` 采用自包含 C++20 实现，禁止引入 OpenSSL、Boost 或其他重型第三方运行期依赖。
+### 4.6 Zero External Dependencies & Cross-Platform Constraint
 
-### 4.7 MVP v0.1 范围锁定
+- The core engine is strictly restricted to the C++20 standard library and standard POSIX file/socket APIs, supporting both macOS (Apple clang 21, `arm64`, `F_FULLFSYNC`) and Linux (GCC 11.4+, `x86_64`, `fdatasync`).
+- `CRC32C` and `HMAC-SHA256` use self-contained C++20 implementations; introducing OpenSSL, Boost, or other heavy third-party runtime dependencies is prohibited.
 
-- MVP v0.1 严格限定于 **4 个核心子系统**（`field_slab` + `storage_backend`、`state_field`、`sync_protocol`、`permit_field` + `sink_interface`）与 **4 项多进程故障验证基准**。
-- 严禁在 v0.1 中擅自扩张范围引入 Web UI、外部协议兼容代理层、通用 SQL/时序查询引擎或动态脚本插件运行时。
+### 4.7 MVP v0.1 Scope Lock
 
-## 5. 隐私与发布安全红线
+- MVP v0.1 is strictly scoped to **4 core subsystems** (`field_slab` + `storage_backend`, `state_field`, `sync_protocol`, `permit_field` + `sink_interface`) and **4 multi-process fault-verification benchmarks**.
+- Expanding v0.1 scope to introduce a Web UI, external protocol proxy layer, general SQL/time-series query engine, or dynamic script-plugin runtime is strictly prohibited.
 
-- 提交任何代码、构建脚本、测试日志或文档前，必须全文扫描确认零命中：个人本机绝对路径、私人邮箱或真实姓名、内部公司/项目/主机别名、私网 IP 地址、任何密钥/Token/凭据，以及非公开私有工具或平台名称。
-- 仓库内全部规范与构建说明必须保持 100% 工具链无关，仅引用标准公开工具（`cmake`、`make`、`clang++`、`g++`、`git`）。
+## 5. Privacy & Release Security Redlines
+
+- Before committing any code, build scripts, test logs, or documentation, run a full scan confirming zero matches for: personal local absolute paths, private email addresses or real names, internal company/project/host aliases, private IP addresses, any keys/tokens/credentials, and non-public private tool or platform names.
+- All specifications and build instructions in the repository must remain 100% toolchain-agnostic, referencing only standard public tools (`cmake`, `make`, `clang++`, `g++`, `git`).

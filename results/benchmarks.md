@@ -1,36 +1,38 @@
-# field-engine 实测基准与多机跨架构验证报告
+**English** | [简体中文](../docs/zh-CN/results/benchmarks.md)
 
-> **证据等级声明（依据 [AGENTS.md](../AGENTS.md) 第 3 节）**
+# field-engine Benchmark & Multi-Host Cross-Architecture Verification Report
+
+> **Evidence Tier Declaration (per [AGENTS.md](../AGENTS.md) Section 3)**
 >
-> - **证据等级 3（单元测试与 Sanitizer 验证）**：12 组单元、并半格性质、并发竞态与回归测试（`field_engine_tests`），均在 `Release`（`-O2 -Werror`）与 `ASan+UBSan`（`-O1 -g -fsanitize=address,undefined`）下全量通过。
-> - **证据等级 4（原型单机多进程与三机异构集群实测）**：本报告全部吞吐、延迟分位、磁盘落盘与真实 `SIGKILL` 崩溃恢复指标，均来自目标硬件上的真实可执行文件运行记录；仅代表原型在受控任务规模下的实测表现，**不得外推为跨地域生产级 SLA，亦不构成对任何商业或开源中间件的替代宣称**。
+> - **Evidence Tier 3 (Unit Tests & Sanitizer Verification)**: All 12 unit, join-semilattice property, concurrency race, and regression test suites (`field_engine_tests`) pass in both `Release` (`-O2 -Werror`) and `ASan+UBSan` (`-O1 -g -fsanitize=address,undefined`) builds.
+> - **Evidence Tier 4 (Prototype Single-Host Multi-Process & 3-Host Heterogeneous Cluster Measurements)**: All throughput, latency percentile, disk persistence, and real `SIGKILL` crash-recovery figures in this report come from real executable runs on target hardware. They reflect prototype behavior at controlled workload scales only, **must not be extrapolated into geo-distributed production SLAs, and constitute no replacement claim for any commercial or open-source middleware**.
 
 ---
 
-## 1. 测试环境与编译配置
+## 1. Test Environment & Build Configuration
 
-全部二进制仅依赖 C++20 标准库与标准 POSIX API，编译参数统一启用 `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread`（零告警）。
+All binaries depend solely on the C++20 standard library and standard POSIX APIs, compiled uniformly with `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread` (zero warnings).
 
-| 节点标识 | 操作系统与架构 | 编译器与版本 | CPU 核数 | 持久化同步原语 | 网络拓扑与实测 RTT 基准 |
+| Host Label | OS & Architecture | Compiler & Version | CPU Cores | Durability Sync Primitive | Network Topology & Measured RTT Baseline |
 | --- | --- | --- | --- | --- | --- |
-| `Host-1` | macOS `arm64` | Apple Clang 21.0.0 | 10-core | `F_FULLFSYNC` | 同局域网至 `Host-2`：avg 5.36 ms（4.53–6.07 ms） |
-| `Host-2` | Linux `x86_64` | G++ 11.4.0 | 6-core | `fdatasync` | 同局域网至 `Host-1`：avg 5.36 ms（4.53–6.07 ms） |
-| `Host-3` | macOS `arm64` | 复用 `Host-1` 编译产物 | — | `F_FULLFSYNC` | 跨广域覆盖网络（1280 B 接口 MTU）；至 `Host-1` avg 29.55 ms（23.02–39.01 ms），至 `Host-2` avg 16.79 ms（15.05–18.75 ms） |
+| `Host-1` | macOS `arm64` | Apple Clang 21.0.0 | 10-core | `F_FULLFSYNC` | Same LAN to `Host-2`: avg 5.36 ms (4.53–6.07 ms) |
+| `Host-2` | Linux `x86_64` | G++ 11.4.0 | 6-core | `fdatasync` | Same LAN to `Host-1`: avg 5.36 ms (4.53–6.07 ms) |
+| `Host-3` | macOS `arm64` | Reused `Host-1` binary | — | `F_FULLFSYNC` | Cross-WAN overlay network (1280 B interface MTU); to `Host-1` avg 29.55 ms (23.02–39.01 ms), to `Host-2` avg 16.79 ms (15.05–18.75 ms) |
 
-### 证据等级 3：单元测试与 Sanitizer 汇总
+### Evidence Tier 3: Unit Test & Sanitizer Summary
 
-| 目标主机 | 构建系统与模式 | 测试结果 |
+| Target Host | Build System & Mode | Test Result |
 | --- | --- | --- |
-| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make Release (`-O2`/`-O3 -Werror`) | **12 / 12 PASS**（0 告警） |
-| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS**（0 告警 / 0 越界 / 0 UB，Bench 1–4 `--scale small` 全通过） |
-| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make Release (`-O2 -Werror`) | **12 / 12 PASS**（0 告警） |
-| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS**（0 告警 / 0 越界 / 0 UB，Bench 1–4 `--scale small` 全通过） |
+| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make Release (`-O2`/`-O3 -Werror`) | **12 / 12 PASS** (0 warnings) |
+| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS** (0 warnings / 0 OOB / 0 UB; Bench 1–4 `--scale small` all pass) |
+| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make Release (`-O2 -Werror`) | **12 / 12 PASS** (0 warnings) |
+| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS** (0 warnings / 0 OOB / 0 UB; Bench 1–4 `--scale small` all pass) |
 
 ---
 
-## 2. 单机基准实测（Bench 1–4，证据等级 4）
+## 2. Single-Host Benchmarks (Bench 1–4, Evidence Tier 4)
 
-执行命令：
+Execution commands:
 
 ```bash
 # Host-1 (macOS arm64)
@@ -44,131 +46,131 @@ make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test
 ./build/make-gpp-release/field_engine_bench --bench all
 ```
 
-### 2.1 Bench 1：统一 `FieldSlab` 编解码、状态并算子、双后端存储与热键合并吞吐
+### 2.1 Bench 1: Unified `FieldSlab` Codec, State Join, Dual Backends & Hot-Key Coalescing Throughput
 
-| 指标 | `Host-1` (`macOS arm64`, Apple Clang) | `Host-2` (`Linux x86_64`, G++ 11.4) |
+| Metric | `Host-1` (`macOS arm64`, Apple Clang) | `Host-2` (`Linux x86_64`, G++ 11.4) |
 | --- | --- | --- |
-| `encode_crc32c` 吞吐（rec/s） | 1,778,891.3 | 1,952,818.8 |
-| `decode_crc32c` 吞吐（rec/s） | 2,410,691.4 | 2,806,611.3 |
-| 单条记录平均编码字节数（bytes/rec） | 122.6 | 122.6 |
-| `StateField::join_slab` 吞吐（rec/s） | 1,035,406.6 | 504,747.2 |
-| `InMemoryBackend` 写入吞吐（rec/s） | 2,961,335.8 | 1,995,677.3 |
-| `InMemoryBackend` 单片延迟 `p50` / `p99`（us） | 34.1 / 38.8 | 51.8 / 55.8 |
-| `SlabFileBackend` 落盘吞吐（rec/s，含全刷盘） | 25,488.1 | 32,905.6 |
-| `SlabFileBackend` `append` 延迟 `p50` / `p99`（us） | 82.1 / 215.0 | 59.6 / 92.2 |
-| `SlabFileBackend` 同步刷盘延迟 `p50` / `p99`（us） | 3,864.1 / 5,737.4（`F_FULLFSYNC`） | 2,613.4 / 3,356.1（`fdatasync`） |
-| 活跃窗口热键合并提交总数 / 覆盖撤销 / 胜出执行 | 5,000 / 4,950 / 50 | 5,000 / 4,950 / 50 |
-| 热键合并提交吞吐（rec/s） | 56,929.4 | 45,064.6 |
-| 状态 | **PASS** | **PASS** |
+| `encode_crc32c` throughput (rec/s) | 1,778,891.3 | 1,952,818.8 |
+| `decode_crc32c` throughput (rec/s) | 2,410,691.4 | 2,806,611.3 |
+| Average encoded size per record (bytes/rec) | 122.6 | 122.6 |
+| `StateField::join_slab` throughput (rec/s) | 1,035,406.6 | 504,747.2 |
+| `InMemoryBackend` write throughput (rec/s) | 2,961,335.8 | 1,995,677.3 |
+| `InMemoryBackend` per-slab latency `p50` / `p99` (us) | 34.1 / 38.8 | 51.8 / 55.8 |
+| `SlabFileBackend` durable throughput (rec/s, full flush) | 25,488.1 | 32,905.6 |
+| `SlabFileBackend` `append` latency `p50` / `p99` (us) | 82.1 / 215.0 | 59.6 / 92.2 |
+| `SlabFileBackend` sync flush latency `p50` / `p99` (us) | 3,864.1 / 5,737.4 (`F_FULLFSYNC`) | 2,613.4 / 3,356.1 (`fdatasync`) |
+| Active-window hot-key coalescing submitted / superseded-revoked / winning executed | 5,000 / 4,950 / 50 | 5,000 / 4,950 / 50 |
+| Hot-key coalescing submit throughput (rec/s) | 56,929.4 | 45,064.6 |
+| Status | **PASS** | **PASS** |
 
-### 2.2 Bench 2：Near / Far 地平线隔离、残余重吸收与连续 GC 门禁
+### 2.2 Bench 2: Near / Far Horizon Isolation, Residual Reabsorption & Contiguous GC Gate
 
-| 指标 | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
+| Metric | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
 | --- | --- | --- |
-| 回收并 `unlink` 的 Near 段数 | 11 | 11 |
-| 未受影响的 Far 段数 | 1 | 1 |
-| 回收前 / 回收后磁盘占用（bytes） | 119,440 / 23,704 | 119,440 / 23,704 |
-| 实际释放空间（bytes） | 95,736（80.2%） | 95,736（80.2%） |
-| 重启后恢复的存活任务数 | 40 | 40 |
-| 已裁剪旧桶复活数（`resurrected_pruned`） | 0 | 0 |
-| 状态 | **PASS** | **PASS** |
+| Reclaimed & `unlink`ed Near segments | 11 | 11 |
+| Unaffected Far segments | 1 | 1 |
+| Disk usage before / after reclamation (bytes) | 119,440 / 23,704 | 119,440 / 23,704 |
+| Actual space reclaimed (bytes) | 95,736 (80.2%) | 95,736 (80.2%) |
+| Live tasks recovered after restart | 40 | 40 |
+| Resurrected pruned buckets (`resurrected_pruned`) | 0 | 0 |
+| Status | **PASS** | **PASS** |
 
-### 2.3 Bench 3：多线程并发执行 vs 撤销竞态、按桶围栏与守恒配额
+### 2.3 Bench 3: Multi-Threaded Concurrent Execution vs. Revocation Race, Per-Bucket Fencing & Conserved Permits
 
-| 指标 | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
+| Metric | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
 | --- | --- | --- |
-| 总任务数 / 校验实体数 | 2,000 / 100 | 2,000 / 100 |
-| 终态分布（`executed` / `revoked`） | 1,833 / 167 | 1,485 / 515 |
-| 并发仲裁吞吐（ops/s） | 676,971.8 | 516,497.4 |
-| 双终态违例（`dual_outcome_violations`） | 0 | 0 |
-| 重复执行数（`duplicate_executions`） | 0 | 0 |
-| 过期代际尝试 / 被接受数（`stale_gen`） | 200 / 0 | 200 / 0 |
-| 因果乱序违例（`causal_order_violations`） | 0 | 0 |
-| 并发配额守恒（`permits_conserved`） | 16 / 16 | 16 / 16 |
-| 状态 | **PASS** | **PASS** |
+| Total tasks / verified entities | 2,000 / 100 | 2,000 / 100 |
+| Terminal distribution (`executed` / `revoked`) | 1,833 / 167 | 1,485 / 515 |
+| Concurrent arbitration throughput (ops/s) | 676,971.8 | 516,497.4 |
+| Dual-outcome violations (`dual_outcome_violations`) | 0 | 0 |
+| Duplicate executions (`duplicate_executions`) | 0 | 0 |
+| Stale generation attempts / accepted (`stale_gen`) | 200 / 0 | 200 / 0 |
+| Causal order violations (`causal_order_violations`) | 0 | 0 |
+| Concurrency permits conserved (`permits_conserved`) | 16 / 16 | 16 / 16 |
+| Status | **PASS** | **PASS** |
 
-### 2.4 Bench 4：单机多进程真实 POSIX UDP 3 节点故障集群（`127.0.0.1`，`--mtu 1200`）
+### 2.4 Bench 4: Single-Host Multi-Process Real POSIX UDP 3-Node Fault Cluster (`127.0.0.1`, `--mtu 1200`)
 
-全部子场景均在节点优雅停机后强制校验独立汇点终态 `STATS` 与 `SETTLED_KEYS` 查询成功（拒绝回退至停机前旧统计），按 `(EntityId, SeqNo)` 审计表校验 `unique_settled`、`duplicate_execution_successes == 0`、`duplicate_revoke_successes == 0`、`dual_outcome_violations == 0`，并核对实际终态键集合与预期工作负载键集合严格相等（`keys_exact=1`）。
+All sub-scenarios enforce post-graceful-shutdown terminal `STATS` and `SETTLED_KEYS` queries against the standalone sink (rejecting fallback to pre-shutdown statistics), verify `unique_settled`, `duplicate_execution_successes == 0`, `duplicate_revoke_successes == 0`, and `dual_outcome_violations == 0` over the `(EntityId, SeqNo)` audit table, and confirm exact set equality between settled keys and expected workload keys (`keys_exact=1`).
 
-| 子场景 | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
+| Sub-Scenario | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
 | --- | --- | --- |
-| **4a 稳态收敛与分片重组** | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1612`, `frag_tx_slabs=26`, `frag_rx_frames=552`, `dual_violations=0`, `auth_fail=0` (**PASS**) | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1410`, `frag_tx_slabs=24`, `frag_rx_frames=564`, `dual_violations=0`, `auth_fail=0` (**PASS**) |
-| **4b `SIGKILL` 崩溃与磁盘恢复** | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=4`, `recovery_converge_ms=1969`, `dual_violations=0` (**PASS**) | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=3`, `recovery_converge_ms=1912`, `dual_violations=0` (**PASS**) |
-| **4c 内存节点 `SIGKILL` + 冷启动观察者 + 15% 丢包** | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=7`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=6`, `observer_bootstrap_ms=639`, `udp_dropped_sim=68`, `converge_ms=2269`, `dual_violations=0` (**PASS**) | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=5`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=0`, `observer_bootstrap_ms=340`, `udp_dropped_sim=78`, `converge_ms=3169`, `dual_violations=0` (**PASS**) |
+| **4a Steady-state convergence & fragment reassembly** | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1612`, `frag_tx_slabs=26`, `frag_rx_frames=552`, `dual_violations=0`, `auth_fail=0` (**PASS**) | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1410`, `frag_tx_slabs=24`, `frag_rx_frames=564`, `dual_violations=0`, `auth_fail=0` (**PASS**) |
+| **4b `SIGKILL` crash & disk recovery** | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=4`, `recovery_converge_ms=1969`, `dual_violations=0` (**PASS**) | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=3`, `recovery_converge_ms=1912`, `dual_violations=0` (**PASS**) |
+| **4c In-memory node `SIGKILL` + cold-start observer + 15% packet loss** | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=7`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=6`, `observer_bootstrap_ms=639`, `udp_dropped_sim=68`, `converge_ms=2269`, `dual_violations=0` (**PASS**) | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=5`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=0`, `observer_bootstrap_ms=340`, `udp_dropped_sim=78`, `converge_ms=3169`, `dual_violations=0` (**PASS**) |
 
 ---
 
-## 3. 真实三机跨架构/跨广域异构集群验证（证据等级 4）
+## 3. Real 3-Host Cross-Architecture / Cross-WAN Heterogeneous Cluster Verification (Evidence Tier 4)
 
-三台独立物理主机通过真实 UDP（`--mtu 1200`，主动在 1280 B 覆盖网络 MTU 内触发多片 `FieldSlab` 分片与重组）互联，共享部署在 `Host-1` 上的单进程 TCP `LinearizableSink` 仲裁服务，共同组成 3 节点跨架构（macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`）异构集群。每项场景均在全节点停机后强制执行终态 `STATS` + `SETTLED_KEYS` 独立审计查询，按 `(EntityId, SeqNo)` 校验重复执行/撤销与全键精确匹配；冷启动观察者仅在接收到带完整状态快照标记的 7 项全量快照并交叉校验汇点 GC 水位后方可退出观察状态；围栏接管严格按“构建移交 -> 汇点按桶围栏 -> 汇点按槽认领 -> `FenceNotice` 落盘刷盘 -> 本地吸收确认并广播”五步顺序执行，且未完成接管持久化于 `pending_fence_takeovers_` 直至五步全部收敛。
+Three separate physical hosts communicate over real UDP (`--mtu 1200`, actively triggering multi-fragment `FieldSlab` fragmentation and reassembly inside the 1280 B overlay network MTU) and share a single-process TCP `LinearizableSink` arbitration service hosted on `Host-1`, forming a 3-node cross-architecture heterogeneous cluster (macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`). Every scenario enforces post-shutdown terminal `STATS` + `SETTLED_KEYS` independent audit queries verifying zero duplicate executions/revocations and exact full-key matching on `(EntityId, SeqNo)`. A cold-start observer exits observer mode only after receiving a complete 7-component snapshot marked as a full state snapshot and cross-verifying the sink GC watermark. Fence takeover strictly executes the 5-step sequence ("build handoff -> sink per-bucket fence -> sink per-slot claim -> `FenceNotice` persist & flush -> local absorb/confirm & broadcast"), with incomplete takeovers persisted in `pending_fence_takeovers_` until all five steps converge.
 
-### 3.1 汇总结果表
+### 3.1 Summary Results
 
-| 场景 | 故障与网络条件 | 独立去重终态（执行 / 撤销 / 全键精确匹配） | 收敛 / 恢复耗时 | 分片切片 / 重组分片帧 | 崩溃恢复 / 观察者保护核心观测 | 安全性不变量（双终态 / 重复执行 / 重复撤销 / HMAC 失败 / 配额守恒） | 结论 |
+| Scenario | Fault & Network Conditions | Independent Unique Settled (Exec / Revoke / Exact Key Match) | Convergence / Recovery Time | Fragmented Slabs / Reassembled Frames | Crash-Recovery / Observer-Guard Observations | Safety Invariants (Dual / Dup Exec / Dup Rev / HMAC Fail / Permits) | Verdict |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| **3H-A 跨架构跨广域稳态收敛** | 全节点 `SlabFileBackend`、`--mtu 1200`、每节点 60 任务（20% 撤销） | **180 / 180**（`142` / `38` / `keys_exact=1`） | 4,729 ms | 46 片 / 564 帧（166 次重组） | 三节点均收口至 `unsettled=0`、`active_cursors=18`；`fence_takeover_retries=0` | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
-| **3H-B 跨架构 `SIGKILL` 崩溃与磁盘恢复** | 飞行中对 `Host-2`（Linux `x86_64`）发送真实 `SIGKILL`，停机 1.0 s 后挂载原磁盘目录重启（不带 `--bootstrap-initial`） | **144 / 144**（`120` / `24` / `keys_exact=1`） | 3,071 ms（重启至全量收敛） | 46 片 / 540 帧（125 次重组） | `Host-2`：`recovered_from_disk=1`、`recovered_slabs=10`，重启后继续完成 42 次执行与 7 次撤销；崩溃重放 `dup_rejected=5` 均被幂等拦截 | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
-| **3H-C 跨广域 `InMemoryBackend` `SIGKILL` + 冷启动观察者 + 10% 模拟丢包** | `Host-1`/`Host-2` 持久化、`Host-3` 内存模式；飞行中对 `Host-3` 发送 `SIGKILL`，随后不带 `--bootstrap-initial` 重启并在全集群施加 10% UDP 模拟丢包 | **120 / 120**（`100` / `20` / `keys_exact=1`） | 3,720 ms（重启至全量收敛） | 52 片 / 391 帧（118 次重组） | `Host-3`：`started_as_cold_observer=1`、`observer_writes_blocked=2`（真实 `ObserverColdStart` 拒绝）、`observer_unguarded_writes=0`、`observer_full_snapshot_verified=1`、`observer_bootstrap_ms=27`；全集群真实模拟丢包 `udp_dropped_sim=54` 帧 | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
+| **3H-A Cross-arch WAN steady-state convergence** | All nodes `SlabFileBackend`, `--mtu 1200`, 60 tasks/node (20% revoke) | **180 / 180** (`142` / `38` / `keys_exact=1`) | 4,729 ms | 46 slabs / 564 frames (166 reassemblies) | All 3 nodes converged to `unsettled=0`, `active_cursors=18`; `fence_takeover_retries=0` | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
+| **3H-B Cross-arch `SIGKILL` crash & disk recovery** | In-flight real `SIGKILL` to `Host-2` (Linux `x86_64`), restarted 1.0 s later against original disk directory (without `--bootstrap-initial`) | **144 / 144** (`120` / `24` / `keys_exact=1`) | 3,071 ms (restart to full convergence) | 46 slabs / 540 frames (125 reassemblies) | `Host-2`: `recovered_from_disk=1`, `recovered_slabs=10`; completed 42 executions & 7 revocations post-restart; 5 crash-replay duplicates idempotently rejected (`dup_rejected=5`) | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
+| **3H-C Cross-WAN `InMemoryBackend` `SIGKILL` + cold-start observer + 10% simulated loss** | `Host-1`/`Host-2` persistent, `Host-3` in-memory; in-flight `SIGKILL` to `Host-3`, restarted without `--bootstrap-initial` under cluster-wide 10% simulated UDP packet loss | **120 / 120** (`100` / `20` / `keys_exact=1`) | 3,720 ms (restart to full convergence) | 52 slabs / 391 frames (118 reassemblies) | `Host-3`: `started_as_cold_observer=1`, `observer_writes_blocked=2` (real `ObserverColdStart` rejections), `observer_unguarded_writes=0`, `observer_full_snapshot_verified=1`, `observer_bootstrap_ms=27`; cluster-wide simulated drops `udp_dropped_sim=54` frames | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
 
-### 3.2 分节点实测明细
+### 3.2 Per-Node Breakdown
 
-#### 场景 3H-A（`sink`: `unique_settled=180`, `unique_executed=142`, `unique_revoked=38`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=540`）
+#### Scenario 3H-A (`sink`: `unique_settled=180`, `unique_executed=142`, `unique_revoked=38`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=540`)
 
-| 节点 | 注入任务 / 撤销 | 本地执行 / 撤销 | 未结算任务 / 撤销 | 活跃游标 | UDP 发送帧 / 分片切片 | UDP 接收帧 / 分片帧 / 重组切片 | `peers_fenced` / 重试 | 配额守恒 |
+| Node | Injected Tasks / Revokes | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | `peers_fenced` / Retries | Permits Conserved |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | Node 1 (`Host-1`) | 60 / 13 | 55 / 15 | 0 / 0 | 18 | 362 / 19 | 171 / 151 / 40 | 1 / 0 | 16 / 16 |
 | Node 2 (`Host-2`) | 60 / 13 | 87 / 23 | 0 / 0 | 18 | 330 / 19 | 167 / 139 / 45 | 1 / 0 | 16 / 16 |
 | Node 3 (`Host-3`) | 60 / 12 | 0 / 0 | 0 / 0 | 18 | 48 / 8 | 322 / 274 / 81 | 0 / 0 | 16 / 16 |
 
-> **跨广域延迟与围栏现象如实说明**：在 3H-A 中，`Host-3` 同时承受 `F_FULLFSYNC` 落盘屏障与跨广域 RTT 到 Sink 的同步 RPC 往返，致使 `Host-1` 与 `Host-2` 在默认 `fence_timeout_ms=3000` 阈值下触发了一次确定性按桶/按槽五步原子围栏移交（各 `peers_fenced=1`、`fence_takeover_retries=0`）。全部 180 条任务由接管节点无缝结算（`55+87+0=142` 次执行、`15+23+0=38` 次撤销），`SETTLED_KEYS` 180/180 精确匹配，零任务丢失、零重复执行、零双终态违例。
+> **Disclosure on cross-WAN latency and fencing behavior**: In 3H-A, `Host-3` experienced both `F_FULLFSYNC` persistence barriers and cross-WAN RTT to the Sink for synchronous RPC round-trips, causing `Host-1` and `Host-2` under the default `fence_timeout_ms=3000` threshold to trigger one deterministic 5-step atomic per-bucket/per-slot fence handoff (`peers_fenced=1`, `fence_takeover_retries=0` each). All 180 tasks were seamlessly settled by the takeover nodes (`55+87+0=142` executions, `15+23+0=38` revocations), with exact `SETTLED_KEYS` 180/180 match, zero lost tasks, zero duplicate executions, and zero dual-outcome violations.
 
-#### 场景 3H-B（`sink`: `unique_settled=144`, `unique_executed=120`, `unique_revoked=24`, `dup_rejected=5`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=590`）
+#### Scenario 3H-B (`sink`: `unique_settled=144`, `unique_executed=120`, `unique_revoked=24`, `dup_rejected=5`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=590`)
 
-| 节点 | 磁盘恢复状态 | 本地执行 / 撤销 | 未结算任务 / 撤销 | 活跃游标 | UDP 发送帧 / 分片切片 | UDP 接收帧 / 分片帧 / 重组切片 | `peers_fenced` / 重试 | 配额守恒 |
+| Node | Disk Recovery State | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | `peers_fenced` / Retries | Permits Conserved |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Node 1 (`Host-1`) | 持续在线 | 40 / 8 | 0 / 0 | 18 | 432 / 24 | 157 / 146 / 31 | 1 / 0 | 16 / 16 |
-| Node 2 (`Host-2`, 重启实例) | `recovered_from_disk=1`, `recovered_slabs=10` | 42 / 7 | 0 / 0 | 18 | 124 / 12 | 82 / 73 / 27 | 0 / 0 | 16 / 16 |
-| Node 3 (`Host-3`) | 持续在线 | 33 / 7 | 0 / 0 | 18 | 82 / 10 | 348 / 321 / 67 | 0 / 0 | 16 / 16 |
+| Node 1 (`Host-1`) | Continuously online | 40 / 8 | 0 / 0 | 18 | 432 / 24 | 157 / 146 / 31 | 1 / 0 | 16 / 16 |
+| Node 2 (`Host-2`, restarted instance) | `recovered_from_disk=1`, `recovered_slabs=10` | 42 / 7 | 0 / 0 | 18 | 124 / 12 | 82 / 73 / 27 | 0 / 0 | 16 / 16 |
+| Node 3 (`Host-3`) | Continuously online | 33 / 7 | 0 / 0 | 18 | 82 / 10 | 348 / 321 / 67 | 0 / 0 | 16 / 16 |
 
-> 注：Node 2 崩溃前已在汇点完成 5 次执行与 2 条撤销结算，叠加重启后三节点本地统计（执行 `40+42+33=115`，撤销 `8+7+7=22`）恰好等于汇点去重总计（`120` 执行 / `24` 撤销）；崩溃恢复重放产生的 5 次重复提交被汇点安全拒收（`dup_rejected=5`），独立审计确认 `duplicate_execution_successes=0`、`duplicate_revoke_successes=0` 且 `SETTLED_KEYS` 144/144 精确一致。
+> Note: Prior to crashing, Node 2 had completed 5 executions and 2 revocations at the sink; combined with post-restart local totals across the 3 nodes (executions `40+42+33=115`, revocations `8+7+7=22`), the sums match the sink's deduplicated totals (`120` executions / `24` revocations) exactly. Five duplicate submissions from crash-recovery replay were safely rejected by the sink (`dup_rejected=5`), and independent audit confirmed `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, and exact `SETTLED_KEYS` 144/144 equality.
 
-#### 场景 3H-C（`sink`: `unique_settled=120`, `unique_executed=100`, `unique_revoked=20`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=467`）
+#### Scenario 3H-C (`sink`: `unique_settled=120`, `unique_executed=100`, `unique_revoked=20`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=467`)
 
-| 节点 | 观察者保护状态 | 模拟丢包帧数 | 本地执行 / 撤销 | 未结算任务 / 撤销 | 活跃游标 | UDP 发送帧 / 分片切片 | UDP 接收帧 / 分片帧 / 重组切片 | 配额守恒 |
+| Node | Observer Guard State | Simulated Dropped Frames | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | Permits Conserved |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Node 1 (`Host-1`) | 持续在线 | 16 | 34 / 6 | 0 / 0 | 16 | 264 / 20 | 148 / 127 / 41 | 16 / 16 |
-| Node 2 (`Host-2`) | 持续在线 | 21 | 34 / 6 | 0 / 0 | 16 | 218 / 21 | 153 / 131 / 38 | 16 / 16 |
-| Node 3 (`Host-3`, 观察者重启实例) | `started_as_cold_observer=1`, `writes_blocked=2`, `unguarded=0`, `partial_skipped=0`, `full_snap_verified=1`, `bootstrap_ms=27` | 17 | 32 / 7 | 0 / 0 | 16 | 100 / 11 | 154 / 133 / 39 | 16 / 16 |
+| Node 1 (`Host-1`) | Continuously online | 16 | 34 / 6 | 0 / 0 | 16 | 264 / 20 | 148 / 127 / 41 | 16 / 16 |
+| Node 2 (`Host-2`) | Continuously online | 21 | 34 / 6 | 0 / 0 | 16 | 218 / 21 | 153 / 131 / 38 | 16 / 16 |
+| Node 3 (`Host-3`, observer restart instance) | `started_as_cold_observer=1`, `writes_blocked=2`, `unguarded=0`, `partial_skipped=0`, `full_snap_verified=1`, `bootstrap_ms=27` | 17 | 32 / 7 | 0 / 0 | 16 | 100 / 11 | 154 / 133 / 39 | 16 / 16 |
 
-> 注：Node 3 崩溃前已完成 1 条撤销结算，叠加重启后三节点本地统计（`6+6+7=19`）恰好等于汇点总撤销数 `20`；执行数 `34+34+32=100` 严格一致。在全集群 10% 模拟丢包（共丢弃 54 帧）叠加跨广域链路的条件下，冷启动观察者保护通过真实 `prepare_durable_outbound` 接口严格拦截了 2 次过早写入尝试（`observer_unguarded_writes=0`），直至在 27 ms 收到完整 7 项全量状态快照并校验汇点 GC 水位后方才退出观察状态，随后安全注入并结算新增 24 条任务（`SETTLED_KEYS` 120/120 精确匹配）。
+> Note: Prior to crashing, Node 3 had completed 1 revocation at the sink; combined with post-restart local totals (`6+6+7=19`), the sum equals the sink's `20` total revocations, and executions (`34+34+32=100`) match strictly. Under cluster-wide 10% simulated packet loss (54 frames dropped total) over the cross-WAN link, the cold-start observer guard strictly intercepted 2 premature write attempts via the real `prepare_durable_outbound` interface (`observer_unguarded_writes=0`), exiting observer mode only after receiving the complete 7-component full state snapshot and verifying the sink GC watermark in 27 ms, then safely injecting and settling 24 additional tasks (`SETTLED_KEYS` 120/120 exact match).
 
 ---
 
-## 4. 可复现通用命令示例
+## 4. Reproducible Generic Command Examples
 
-以下示例使用 RFC 5737 文档保留网段（`198.51.100.11` / `198.51.100.12` / `198.51.100.13`）展示三机启动方式；单机本地复现可直接替换为 `127.0.0.1` 或运行 `field_engine_bench --bench 4`。
+The following examples use RFC 5737 documentation IP addresses (`198.51.100.11` / `198.51.100.12` / `198.51.100.13`) to illustrate 3-host startup; for single-host local reproduction, substitute `127.0.0.1` or run `field_engine_bench --bench 4`.
 
 ```bash
-# 1. 在 Host-1 启动共享 LinearizableSink TCP 仲裁服务
+# 1. Start the shared LinearizableSink TCP arbitration service on Host-1
 ./field_engine_node --mode sink --bind 198.51.100.11:19840 \
   --control-file /tmp/fe-run/sink.ready --stats-out /tmp/fe-run/sink.stats --duration-sec 45
 
-# 2. 在 Host-1 启动 Node 1
+# 2. Start Node 1 on Host-1
 ./field_engine_node --mode node --node-id 1 --bind 198.51.100.11:19841 \
   --peer 2:198.51.100.12:19842 --peer 3:198.51.100.13:19843 \
   --sink 198.51.100.11:19840 --storage /tmp/fe-run/n1 --mtu 1200 \
   --tasks 60 --entities 6 --revoke-pct 20 --duration-sec 35 \
   --bootstrap-initial --stats-out /tmp/fe-run/n1.stats
 
-# 3. 在 Host-2 启动 Node 2
+# 3. Start Node 2 on Host-2
 ./field_engine_node --mode node --node-id 2 --bind 198.51.100.12:19842 \
   --peer 1:198.51.100.11:19841 --peer 3:198.51.100.13:19843 \
   --sink 198.51.100.11:19840 --storage /tmp/fe-run/n2 --mtu 1200 \
   --tasks 60 --entities 6 --revoke-pct 20 --duration-sec 35 \
   --bootstrap-initial --stats-out /tmp/fe-run/n2.stats
 
-# 4. 在 Host-3 启动 Node 3（冷启动观察者场景重启时改为 --in-memory 且省略 --bootstrap-initial）
+# 4. Start Node 3 on Host-3 (for cold-start observer restart, switch to --in-memory and omit --bootstrap-initial)
 ./field_engine_node --mode node --node-id 3 --bind 198.51.100.13:19843 \
   --peer 1:198.51.100.11:19841 --peer 2:198.51.100.12:19842 \
   --sink 198.51.100.11:19840 --storage /tmp/fe-run/n3 --mtu 1200 \
@@ -178,9 +180,9 @@ make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test
 
 ---
 
-## 5. 已知实测边界与局限披露
+## 5. Known Measured Boundaries & Limitation Disclosures
 
-1. **线性一致下游汇点形态**：本轮验证中的共享汇点（`--mode sink`）为单进程 TCP RPC 包装的 `InMemoryLinearizableSink`，用于显式验证协议层按桶围栏、按槽认领与互斥终态语义边界，并非高可用持久化共识数据库。
-2. **硬件落盘延迟主导**：`fsync`-before-send 持久化顺序由协议强制执行；在 macOS `F_FULLFSYNC`（p50 ≈ 3.86 ms）与 Linux `fdatasync`（p50 ≈ 2.61 ms）下，单切片持久化吞吐受存储介质真实刷盘延迟上限约束（Bench 1 分别为 25.5k rec/s 与 32.9k rec/s，每片 100 条记录）。
-3. **受控任务规模与时间窗口**：多进程与三机场景聚焦于 120–180 条任务的完整故障/恢复/观察者闭环校验，尚未覆盖长周期（小时级以上）持续压测、真实硬件掉电或超过 `clock_skew_seal_ms`（250 ms）的大幅度时钟跳变场景。
-4. **时钟与广域围栏阈值耦合**：在默认 `fence_timeout_ms=3000` 与 `clock_skew_seal_ms=250` 下，高 RTT 广域节点若同步叠加磁盘刷盘停顿，可能触发保守围栏接管（如 3H-A 所示）；跨广域部署时需依据链路 RTT 与磁盘 `fsync` 尾延迟合理配置心跳与围栏超时窗口。
+1. **Linearizable downstream sink implementation**: The shared sink used in this verification round (`--mode sink`) is a single-process TCP RPC wrapper around `InMemoryLinearizableSink` intended to explicitly validate protocol-level per-bucket fencing, per-slot claiming, and mutually exclusive terminal semantics—not a highly available persistent consensus database.
+2. **Hardware flush latency dominance**: `fsync`-before-send durability ordering is protocol-enforced. Under macOS `F_FULLFSYNC` (p50 ≈ 3.86 ms) and Linux `fdatasync` (p50 ≈ 2.61 ms), per-slab durable throughput is bounded by the storage medium's real flush latency (25.5k rec/s and 32.9k rec/s in Bench 1 at 100 records/slab, respectively).
+3. **Controlled workload scale & time horizon**: Multi-process and 3-host scenarios focus on complete fault/recovery/observer closure across 120–180 tasks and do not yet cover long-running (multi-hour) sustained stress tests, real hardware power loss, or large clock jumps exceeding `clock_skew_seal_ms` (250 ms).
+4. **Coupling between clock/WAN latency and fencing thresholds**: Under the default `fence_timeout_ms=3000` and `clock_skew_seal_ms=250`, a high-RTT WAN node simultaneously experiencing disk flush stalls may trigger a conservative fence takeover (as observed in 3H-A). Cross-WAN deployments should size heartbeat and fencing timeout windows according to link RTT and disk `fsync` tail latency.
