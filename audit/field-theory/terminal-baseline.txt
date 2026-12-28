@@ -1,0 +1,25 @@
+=== control ===
+
+=== Bench 4: Local Multi-Process Real POSIX UDP 3-Node Fault Cluster ===
+  4a_steady_state: unique_settled=180/180 unique_executed=142 unique_revoked=38 dup_exec=0 dup_rev=0 keys_exact=1 converge_ms=1566 frag_tx_slabs=27 frag_rx_frames=566 dual_violations=0 auth_fail=0 -> PASS
+  4b_sigkill_disk_recovery: unique_settled=144/144 dup_exec=0 dup_rev=0 keys_exact=1 recovered_slabs=5 recovery_converge_ms=1823 dual_violations=0 -> PASS
+  4c_sigkill_observer_drop15: unique_settled=120/120 dup_exec=0 dup_rev=0 keys_exact=1 observer_writes_blocked=5 full_snap_verified=1 partial_skipped=0 observer_bootstrap_ms=340 udp_dropped_sim=74 converge_ms=2232 dual_violations=0 -> PASS
+BENCH_4_RESULT=PASS
+
+OVERALL_BENCH_STATUS=PASS
+upstream exit=0
+4a events=180 keys=180 executed=142 revoked=38 outcome_mismatches=0
+=== swap ===
+
+=== Bench 4: Local Multi-Process Real POSIX UDP 3-Node Fault Cluster ===
+  4a_steady_state: unique_settled=180/180 unique_executed=142 unique_revoked=38 dup_exec=0 dup_rev=0 keys_exact=1 converge_ms=1671 frag_tx_slabs=27 frag_rx_frames=570 dual_violations=0 auth_fail=0 -> PASS
+  4b_sigkill_disk_recovery: unique_settled=144/144 dup_exec=0 dup_rev=0 keys_exact=1 recovered_slabs=5 recovery_converge_ms=1845 dual_violations=0 -> PASS
+  4c_sigkill_observer_drop15: unique_settled=120/120 dup_exec=0 dup_rev=0 keys_exact=1 observer_writes_blocked=2 full_snap_verified=1 partial_skipped=0 observer_bootstrap_ms=29 udp_dropped_sim=75 converge_ms=1618 dual_violations=0 -> PASS
+BENCH_4_RESULT=PASS
+
+OVERALL_BENCH_STATUS=PASS
+upstream exit=0
+4a events=180 keys=180 executed=142 revoked=38 outcome_mismatches=2
+  (1000001, 1): expected=R actual=['E']
+  (1000001, 2): expected=E actual=['R']
+Negative control: both mismatches detected as expected
