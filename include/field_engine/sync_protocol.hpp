@@ -321,7 +321,6 @@ struct SyncProtocolConfig {
     int64_t heartbeat_interval_ms{200LL};
     int64_t suspect_timeout_ms{800LL};
     int64_t fence_timeout_ms{2000LL};
-    std::size_t rebalance_hysteresis{kRebalanceHysteresisDelta};
     // Safe per-fragment payload cap: 88B header + 1112B payload = 1200B UDP datagram.
     std::size_t max_udp_payload_bytes{1112U};
     FragmentReassemblyConfig reassembly_config{};
@@ -334,7 +333,6 @@ struct SyncProtocolConfig {
 // - Authenticated UDP framing (self-contained HMAC-SHA256) + sender_boot_id replay protection
 // - Unconditional polymorphic fsync-before-send (append_slab -> flush_and_sync -> fragment & sign)
 // - Bounded MTU fragmentation & reassembly with full-slab dual CRC32C verification
-// - Mass-1 ownership rebalancing with +2 hysteresis
 // - Suspect-Probe-Fence failover carrying full known_seq vectors & node-disjoint ballots
 // - Contiguous global GC watermark aggregation across all un-fenced peers
 // - Non-bypassable Cold-Start Observer Guard with explicit initial-cluster bring-up path
@@ -485,10 +483,6 @@ public:
     [[nodiscard]] Result<std::optional<FieldSlab>> receive_authenticated_slab_datagram(
         std::span<const uint8_t> datagram,
         UtcMs now_utc_ms);
-
-    // Mass-1 ownership hysteresis check: transfer only when source_load >= target_load + 2.
-    [[nodiscard]] bool should_rebalance(std::size_t source_load,
-                                        std::size_t target_load) const noexcept;
 
     // Construct OwnershipLeaseRecords for buckets formerly owned by failed_node_id,
     // advancing each bucket's ballot strictly via next_ballot_above(cur, local_node_id)

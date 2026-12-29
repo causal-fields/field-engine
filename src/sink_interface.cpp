@@ -103,10 +103,10 @@ SinkArbitrationResult InMemoryLinearizableSink::begin_execute(const TaskRecord& 
 
     const EntitySeqKey key{task.entity_id, task.seq};
     if (const auto out_it = outcomes_.find(key); out_it != outcomes_.end()) {
-        if (out_it->second.outcome == TerminalOutcome::Executed) {
+        if (out_it->second.record.outcome == TerminalOutcome::Executed) {
             return make_result(StatusCode::AlreadySettled, TerminalOutcome::Executed);
         }
-        if (out_it->second.outcome == TerminalOutcome::Revoked) {
+        if (out_it->second.record.outcome == TerminalOutcome::Revoked) {
             return make_result(StatusCode::ConflictRevoked, TerminalOutcome::Revoked);
         }
     }
@@ -350,10 +350,10 @@ SinkArbitrationResult InMemoryLinearizableSink::try_revoke(const RevokeTombstone
     }
 
     if (const auto out_it = outcomes_.find(key); out_it != outcomes_.end()) {
-        if (out_it->second.outcome == TerminalOutcome::Executed) {
+        if (out_it->second.record.outcome == TerminalOutcome::Executed) {
             return make_result(StatusCode::ConflictExecuted, TerminalOutcome::Executed);
         }
-        if (out_it->second.outcome == TerminalOutcome::Revoked) {
+        if (out_it->second.record.outcome == TerminalOutcome::Revoked) {
             return make_result(StatusCode::AlreadySettled, TerminalOutcome::Revoked);
         }
     }
@@ -408,12 +408,14 @@ void InMemoryLinearizableSink::record_outcome_locked(const EntitySeqKey& key,
     if (config_.max_diagnostic_outcomes == 0U) {
         return;
     }
-    const auto [it, inserted] = outcomes_.emplace(key, record);
-    if (!inserted) {
-        it->second = record;
+    if (const auto existing = outcomes_.find(key); existing != outcomes_.end()) {
+        existing->second.record = record;
         return;
     }
     outcome_fifo_.push_back(key);
+    auto fifo_it = outcome_fifo_.end();
+    --fifo_it;
+    outcomes_.emplace(key, DiagnosticOutcomeEntry{record, fifo_it});
     while (outcomes_.size() > config_.max_diagnostic_outcomes && !outcome_fifo_.empty()) {
         const EntitySeqKey oldest = outcome_fifo_.front();
         outcome_fifo_.pop_front();
@@ -441,14 +443,12 @@ Status InMemoryLinearizableSink::advance_gc_watermark(BucketId new_watermark, Ep
             }
         }
         for (auto it = outcomes_.begin(); it != outcomes_.end();) {
-            if (it->second.due_bucket <= sink_gc_watermark_) {
+            if (it->second.record.due_bucket <= sink_gc_watermark_) {
+                outcome_fifo_.erase(it->second.fifo_it);
                 it = outcomes_.erase(it);
             } else {
                 ++it;
             }
-        }
-        while (!outcome_fifo_.empty() && outcomes_.find(outcome_fifo_.front()) == outcomes_.end()) {
-            outcome_fifo_.pop_front();
         }
     }
     return Status::Ok();
@@ -480,7 +480,7 @@ Result<SinkSlotState> InMemoryLinearizableSink::query_slot_state(SlotId slot_id)
 TerminalOutcome InMemoryLinearizableSink::query_outcome(EntityId entity_id, SeqNo seq) const {
     std::lock_guard<std::mutex> lock(mutex_);
     const auto it = outcomes_.find(EntitySeqKey{entity_id, seq});
-    return (it == outcomes_.end()) ? TerminalOutcome::Pending : it->second.outcome;
+    return (it == outcomes_.end()) ? TerminalOutcome::Pending : it->second.record.outcome;
 }
 
 std::optional<OutcomeRecord> InMemoryLinearizableSink::query_outcome_record(EntityId entity_id,
@@ -490,15 +490,15 @@ std::optional<OutcomeRecord> InMemoryLinearizableSink::query_outcome_record(Enti
     if (it == outcomes_.end()) {
         return std::nullopt;
     }
-    return it->second;
+    return it->second.record;
 }
 
 std::vector<SettledOutcomeEntry> InMemoryLinearizableSink::settled_outcomes() const {
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<SettledOutcomeEntry> out;
     out.reserve(outcomes_.size());
-    for (const auto& [key, record] : outcomes_) {
-        out.push_back(SettledOutcomeEntry{key, record});
+    for (const auto& [key, entry] : outcomes_) {
+        out.push_back(SettledOutcomeEntry{key, entry.record});
     }
     std::sort(out.begin(), out.end(), [](const SettledOutcomeEntry& a, const SettledOutcomeEntry& b) {
         return a.key.entity_id != b.key.entity_id ? a.key.entity_id < b.key.entity_id
@@ -526,6 +526,11 @@ SeqNo InMemoryLinearizableSink::query_settled_seq(EntityId entity_id) const {
 std::size_t InMemoryLinearizableSink::settled_outcome_count() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return outcomes_.size();
+}
+
+std::size_t InMemoryLinearizableSink::diagnostic_outcome_fifo_size() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return outcome_fifo_.size();
 }
 
 std::size_t InMemoryLinearizableSink::settled_seq_entity_count() const {

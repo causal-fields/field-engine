@@ -1894,12 +1894,6 @@ Result<std::optional<FieldSlab>> SyncCoordinator::receive_authenticated_slab_dat
     return feed_verified_slab_frame(decoded.value, now_utc_ms);
 }
 
-bool SyncCoordinator::should_rebalance(std::size_t source_load,
-                                       std::size_t target_load) const noexcept {
-    return source_load >= target_load &&
-           (source_load - target_load) >= config_.rebalance_hysteresis;
-}
-
 std::vector<OwnershipLeaseRecord> SyncCoordinator::build_fence_handoff(
     NodeId failed_node_id,
     const std::vector<BucketId>& affected_buckets,

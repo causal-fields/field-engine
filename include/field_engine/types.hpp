@@ -77,9 +77,6 @@ static_assert(make_ballot(0ULL, 1U) != 0ULL);
 // Default bounded clock-skew seal margin (|delta_t| < delta_seal).
 inline constexpr int64_t kDefaultClockSkewSealMs = 250LL;
 
-// Mass-1 ownership rebalancing hysteresis threshold (+2).
-inline constexpr std::size_t kRebalanceHysteresisDelta = 2U;
-
 enum class HorizonLane : uint8_t {
     Near = 0,
     Far = 1,

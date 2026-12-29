@@ -23,10 +23,10 @@
 
 - **统一不可变 `FieldSlab`（v2）**：内存快照、磁盘追加段（`Near`/`Far` 双地平线）与对端传输共享同一套端序安全二进制帧与单调并算子 $\sqcup$。活跃段尾部半帧截断至最后一个合法切片边界；已封口段与段中损坏返回硬错误 `Corruption`。不存在独立 WAL 双写、独立墓碑文件或后台全量压实树。
 - **双后端零算法切换**：`InMemoryBackend` 强制不可绕过的冷启动观察者保护；`SlabFileBackend` 提供组提交 `F_FULLFSYNC`/`fdatasync`、32B `FSEL` 认证封口尾、`O_EXCL` 目录预扫描、写盘失败回滚，以及目录 `fsync` 保护的残余重吸收与 `unlink`。
-- **因果状态场与惰性热键合并（L1–L3）**：`(EntityId, SeqNo, due_bucket)` 坐标承载即时因果流、有界时钟偏斜延迟桶（$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`）。热键主导关系在读取期依据桶级 48B `CoalesceWatermarkRecord` 见证（`witness_due_bucket`）惰性推导；`join` 期间绝不提前将任务改写为撤销。实体级单调游标与逐实体 `settled_seq` 和桶级 `pi_W` GC 严格分离；游标内存为 $O(|E_{\text{active}}|)$。
-- **对称无主配额分散与围栏**：总量守恒的 `CMax` 配额池采用确定性初始划分、`(slot_gen, slot_handoff_seq)` 全序通量、工作量量子迟滞（`min_work_quantum_before_yield = 2`）与槽位/对端循环分散、单调需求轮次与服务轮次去重，以及仅由单调选票与汇点按槽原子认领仲裁的无主对称围栏接管。
-- **紧凑心跳、中继 Gossip 与流式恢复同步**：传输无关的认证帧运行于 `--transport udp|tcp`（默认 `udp`）并支持 MTU 分片/重组。同步采用 84B `FrontierHeartbeat` 载荷、32B `SlabPullReq`、24B `RecoverySyncReq`，带中继 boot-id 标记与已校验 WAL 拉取下限的按源 boot 权威表，流式分块只读观察者快照（`RecoverySyncSnap` 加有界前缀分块），以及在线 GC 水位推进——仅当已观测到存活进展且确认无复制缺口时才排除已 `Fenced` 对端。
-- **本地 WAL 持久化 fail-stop 边界**：本地 WAL 追加或 `fsync` 任一失败（初始提交、出站切片、入站持久化、观察者引导或停机刷盘）时，节点以非零退出码立即退出而非继续运行；存活节点随后对称围栏并接管。不存在存储层跨副本写 Quorum，数据在传播到对端前因本地崩溃或磁盘损毁造成的丢失属于明确披露的物理边界。
+- **因果状态场与惰性热键合并（L1–L3）**：`(EntityId, SeqNo, due_bucket)` 坐标承载即时因果流、有界时钟偏斜延迟桶（$|\Delta t| < \Delta_{\text{seal}}$）与无夏令时歧义的纯 UTC 周期槽（`sched:<job_id>:<utc_slot_ts>`）。热键主导关系在读取期依据桶级 48B `CoalesceWatermarkRecord` 见证（`witness_due_bucket`，$O(|K_{\text{active\_groups}}| \cdot |B_{\text{unpruned\_touched}}|)$，由 `pi_W` 回收）惰性推导，并在跳过已结算序号前与合并顺序无关地投影；`join` 期间绝不提前将任务改写为撤销。实体级单调游标与活跃实体 `known_seq` 载体和桶级 `pi_W` GC 严格分离（$O(|E_{\text{active}}|)$，拒绝已退休实体的孤儿载体）；安全实体遗忘依赖“已封口分叉永不复用”契约（`close_entity` 为库级原语，多进程演示运行器保持 `closed = false`）。
+- **对称无主配额分散与围栏**：总量守恒的 `CMax` 配额池采用确定性初始划分、`(slot_gen, slot_handoff_seq)` 全序通量、工作量量子迟滞（`min_work_quantum_before_yield = 2`）与对称本地两级分散（经 `transfer_peer_cursor_` 对零持有或争用正需求对端循环优先；仅当所有需求对端在本地均已持有至少 1 槽时才按需求量分配剩余富余）、单调需求轮次与服务轮次去重，以及仅由单调选票与汇点按槽原子认领仲裁的无主对称围栏接管。
+- **紧凑心跳、中继 Gossip 与流式恢复同步**：传输无关的认证帧运行于 `--transport udp|tcp`（默认 `udp`，UDP 上限为 IPv4 65507B，TCP 上限为 65536B）并支持 MTU 分片/重组。同步采用 84B `FrontierHeartbeat` 载荷、32B `SlabPullReq`、24B `RecoverySyncReq`，带中继 boot-id 标记与已校验 WAL 拉取下限的按源 boot 权威表，流式分块只读观察者快照（`RecoverySyncSnap` 加有界前缀分块），以及在线 GC 水位推进——仅当已观测到存活进展且确认无复制缺口时才排除已 `Fenced` 对端。
+- **离线自愈与本地 WAL fail-stop 边界**：临时节点离线、丢包与 TCP 背压通过单调状态吸收与拉取/中继恢复自动自愈，无需跨副本写 Quorum；故障切换期间局部接管声明的短暂重叠由线性一致汇点仲裁。本地 WAL 追加或 `fsync` 任一失败（初始提交、出站切片、入站持久化、观察者引导或停机刷盘）时，节点以非零退出码立即退出而非继续运行；存活节点随后对称围栏并接管。不存在存储层跨副本写 Quorum 掩盖未复制数据的本地崩溃或磁盘损毁；此物理边界如实披露。
 
 ## 目录结构
 
@@ -128,3 +128,4 @@ make CXX=g++ header-check && make CXX=g++ test
 - 不宣称具备从 TLA+ 形式化规约到本实现的形式化精化证明；统计指标一致不构成状态图同构。
 - MVP v0.1 不包含 Web 界面、多协议代理层、本地时区/夏令时 Cron 解析器或动态脚本运行时。
 - 缺乏线性一致下游汇点或超出有界时钟偏斜假设时，不提供安全承诺；不以跨副本写 Quorum 掩盖本地崩溃丢失。
+- 参考实现 `InMemoryLinearizableSink` 的 `settled_seq_` 按不同历史实体增长，而诊断终态 FIFO 在 GC 时以 $O(1)$ 同步清理（`max_diagnostic_outcomes`，`0 = disabled`）。

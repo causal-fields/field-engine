@@ -1,7 +1,7 @@
 #pragma once
 
-#include <deque>
 #include <functional>
+#include <list>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -167,7 +167,7 @@ public:
 struct InMemoryLinearizableSinkConfig {
     int64_t bucket_width_ms{1000LL};
     int64_t clock_skew_seal_ms{kDefaultClockSkewSealMs};
-    // Bounded diagnostic outcome ring capacity (0 = unbounded). Core safety depends
+    // Bounded diagnostic outcome ring capacity (0 = disabled). Core safety depends
     // solely on settled_seq_, never on outcomes_ retention.
     std::size_t max_diagnostic_outcomes{65536U};
 };
@@ -241,9 +241,15 @@ public:
     // High-water mark of simultaneously registered in-flight executions.
     [[nodiscard]] std::size_t max_concurrent_active() const;
     [[nodiscard]] std::size_t settled_outcome_count() const;
+    [[nodiscard]] std::size_t diagnostic_outcome_fifo_size() const;
     [[nodiscard]] std::size_t settled_seq_entity_count() const;
 
 private:
+    struct DiagnosticOutcomeEntry {
+        OutcomeRecord record{};
+        std::list<EntitySeqKey>::iterator fifo_it{};
+    };
+
     // Exception rollback: releases key only when slot id and exact non-zero ticket match.
     void rollback_in_flight(const EntitySeqKey& key, SlotId slot_id, uint64_t ticket) noexcept;
     // Caller holds mutex_. Releases the in-flight registration of key; clears the slot's
@@ -256,8 +262,8 @@ private:
     BucketId sink_gc_watermark_{0U};
     std::unordered_map<BucketId, EpochGen> sink_bucket_gen_{};
     std::unordered_map<SlotId, SinkSlotState> slots_{};
-    std::unordered_map<EntitySeqKey, OutcomeRecord, EntitySeqKeyHash> outcomes_{};
-    std::deque<EntitySeqKey> outcome_fifo_{};
+    std::unordered_map<EntitySeqKey, DiagnosticOutcomeEntry, EntitySeqKeyHash> outcomes_{};
+    std::list<EntitySeqKey> outcome_fifo_{};
     std::unordered_map<EntitySeqKey, ActiveExecutionEntry, EntitySeqKeyHash> sink_active_{};
     std::unordered_map<BucketId, std::size_t> bucket_in_flight_count_{};
     uint64_t next_ticket_id_{1U};

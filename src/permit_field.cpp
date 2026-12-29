@@ -45,7 +45,6 @@ PermitField::PermitField(PermitFieldConfig config) : config_(std::move(config)) 
         slots_[i].in_flight = false;
         slots_[i].active_lease_id = 0ULL;
         slots_[i].sink_claim_confirmed = false;
-        slots_[i].acquired_utc_ms = 0LL;
     }
 }
 
@@ -64,7 +63,6 @@ Result<PermitSlotLease> PermitField::try_acquire_slot(UtcMs now_utc_ms) {
             const uint64_t lease_id = next_lease_id_++;
             slot.in_flight = true;
             slot.active_lease_id = lease_id;
-            slot.acquired_utc_ms = now_utc_ms;
             acquire_cursor_ = (idx + 1U) % n;
             return {PermitSlotLease{slot.slot_id, slot.slot_gen, slot.owner_node_id, now_utc_ms,
                                     lease_id},
@@ -89,7 +87,6 @@ Status PermitField::release_slot(const PermitSlotLease& lease) {
     }
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
-    slot.acquired_utc_ms = 0LL;
     if (slot.executions_since_claim < std::numeric_limits<uint32_t>::max()) {
         ++slot.executions_since_claim;
     }
@@ -146,7 +143,6 @@ Result<PermitFluxRecord> PermitField::transfer_slot(SlotId slot_id, NodeId targe
     slot.sink_claim_confirmed = false;
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
-    slot.acquired_utc_ms = 0LL;
     slot.executions_since_claim = 0U;
     demand_cycle_dirty_ = true;
     if (const auto demand_it = peer_demands_.find(target_node_id);
@@ -172,7 +168,6 @@ void PermitField::apply_flux_locked(const PermitFluxRecord& flux) {
         slot.sink_claim_confirmed = false;
         slot.in_flight = false;
         slot.active_lease_id = 0ULL;
-        slot.acquired_utc_ms = 0LL;
         slot.executions_since_claim = 0U;
         if (flux.to_node_id == config_.local_node_id) {
             demand_cycle_dirty_ = true;
@@ -278,43 +273,67 @@ std::optional<PermitDemand> PermitField::peer_demand_for(NodeId peer_id) const {
     return it->second;
 }
 
-std::optional<NodeId> PermitField::select_demand_target_locked() const {
-    std::optional<NodeId> best_node;
-    uint32_t best_wanted = 0U;
+std::optional<NodeId> PermitField::select_demand_target_locked(bool has_surplus) const {
+    std::unordered_map<NodeId, uint32_t> observed_owned;
+    for (const auto& slot : slots_) {
+        if (slot.owner_node_id != kInvalidNodeId) {
+            ++observed_owned[slot.owner_node_id];
+        }
+    }
+
     auto cyclic_rank = [cursor = transfer_peer_cursor_](NodeId id) noexcept -> uint64_t {
         if (id > cursor) {
             return static_cast<uint64_t>(id - cursor);
         }
         return static_cast<uint64_t>(id) + 0x100000000ULL;
     };
+
+    std::optional<NodeId> best_zero_owned;
+    std::optional<NodeId> best_cyclic;
+    std::optional<NodeId> best_by_demand;
+    uint32_t best_wanted = 0U;
+
     for (const auto& [node_id, demand] : peer_demands_) {
         if (node_id == config_.local_node_id || demand.wanted_permits == 0U ||
             fenced_peers_.find(node_id) != fenced_peers_.end()) {
             continue;
         }
-        if (!best_node.has_value() || demand.wanted_permits > best_wanted ||
+        const auto owned_it = observed_owned.find(node_id);
+        const uint32_t owned_slots = (owned_it == observed_owned.end()) ? 0U : owned_it->second;
+        if (owned_slots == 0U &&
+            (!best_zero_owned.has_value() ||
+             cyclic_rank(node_id) < cyclic_rank(*best_zero_owned))) {
+            best_zero_owned = node_id;
+        }
+        if (!best_cyclic.has_value() || cyclic_rank(node_id) < cyclic_rank(*best_cyclic)) {
+            best_cyclic = node_id;
+        }
+        if (!best_by_demand.has_value() || demand.wanted_permits > best_wanted ||
             (demand.wanted_permits == best_wanted &&
-             cyclic_rank(node_id) < cyclic_rank(*best_node))) {
-            best_node = node_id;
+             cyclic_rank(node_id) < cyclic_rank(*best_by_demand))) {
+            best_by_demand = node_id;
             best_wanted = demand.wanted_permits;
         }
     }
-    return best_node;
+
+    if (best_zero_owned.has_value()) {
+        return best_zero_owned;
+    }
+    if (!has_surplus) {
+        return best_cyclic;
+    }
+    return best_by_demand;
 }
 
 std::optional<NodeId> PermitField::select_demand_transfer_target() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    return select_demand_target_locked();
+    return select_demand_target_locked(true);
 }
 
 Result<PermitFluxRecord> PermitField::transfer_one_idle_slot_locked(uint32_t local_ready_work,
                                                                     bool* was_surplus_out) {
     if (!is_valid_ballot_node_id(config_.local_node_id) || slots_.empty()) {
         return {{}, Status::Error(StatusCode::InvalidArgument)};
-    }
-    const auto best_node = select_demand_target_locked();
-    if (!best_node.has_value()) {
-        return {{}, Status::Error(StatusCode::NoPermitAvailable)};
     }
 
     uint32_t local_idle_confirmed = 0U;
@@ -328,6 +347,10 @@ Result<PermitFluxRecord> PermitField::transfer_one_idle_slot_locked(uint32_t loc
         return {{}, Status::Error(StatusCode::NoPermitAvailable)};
     }
     const bool has_surplus = (local_idle_confirmed > local_ready_work);
+    const auto best_node = select_demand_target_locked(has_surplus);
+    if (!best_node.has_value()) {
+        return {{}, Status::Error(StatusCode::NoPermitAvailable)};
+    }
     if (was_surplus_out != nullptr) {
         *was_surplus_out = has_surplus;
     }
@@ -375,7 +398,6 @@ Result<PermitFluxRecord> PermitField::transfer_one_idle_slot_locked(uint32_t loc
     slot.sink_claim_confirmed = false;
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
-    slot.acquired_utc_ms = 0LL;
     slot.executions_since_claim = 0U;
     yield_cursor_ = (*best_idx + 1U) % n;
     transfer_peer_cursor_ = target;
@@ -562,7 +584,6 @@ std::vector<PermitFluxRecord> PermitField::fence_failed_node(NodeId failed_node_
         slot.in_flight = false;
         slot.active_lease_id = 0ULL;
         slot.sink_claim_confirmed = false;
-        slot.acquired_utc_ms = 0LL;
         slot.executions_since_claim = 0U;
 
         reclaimed.push_back(PermitFluxRecord{failed_node_id, config_.local_node_id, slot.slot_id,

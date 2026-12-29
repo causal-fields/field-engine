@@ -134,6 +134,14 @@ Status StateField::finish_recovery_replay(UtcMs now_utc_ms) {
         (void)prune_settled_buckets(confirmed_gc_watermark_, now_utc_ms);
     } else if (confirmed_gc_watermark_ > 0ULL) {
         enforce_gc_watermark(confirmed_gc_watermark_);
+    } else {
+        for (auto it = carrier_known_seq_.begin(); it != carrier_known_seq_.end();) {
+            if (!is_active_entity(it->first)) {
+                it = carrier_known_seq_.erase(it);
+            } else {
+                ++it;
+            }
+        }
     }
     if (config_.max_active_entities > 0U &&
         count_distinct_active_entities() > config_.max_active_entities) {
@@ -248,17 +256,7 @@ Status StateField::join_slab_impl(const FieldSlab& slab, bool defer_capacity_che
                 }
             }
         } else if (const auto* lease = std::get_if<OwnershipLeaseRecord>(&record)) {
-            if (lease->owner_node_id == kInvalidNodeId) {
-                for (const auto& entry : lease->known_seq_vector) {
-                    if (entry.known_seq == 0ULL) {
-                        continue;
-                    }
-                    auto [it, ins] = carrier_known_seq_.emplace(entry.entity_id, entry.known_seq);
-                    if (!ins && entry.known_seq > it->second) {
-                        it->second = entry.known_seq;
-                    }
-                }
-            } else if (!is_bucket_pruned(lease->bucket_id)) {
+            if (lease->owner_node_id != kInvalidNodeId && !is_bucket_pruned(lease->bucket_id)) {
                 const auto it = bucket_leases_.find(lease->bucket_id);
                 if (it == bucket_leases_.end()) {
                     bucket_leases_.emplace(lease->bucket_id, merge_lease(*lease, *lease));
@@ -280,11 +278,11 @@ Status StateField::join_slab_impl(const FieldSlab& slab, bool defer_capacity_che
             if (is_bucket_pruned(task->due_bucket)) {
                 continue;
             }
-            if (task->seq <= effective_settled_seq(task->entity_id)) {
-                continue;
-            }
             if (task->coalescing_key != 0ULL) {
                 insert_coalesce_watermark(project_watermark(*task));
+            }
+            if (task->seq <= effective_settled_seq(task->entity_id)) {
+                continue;
             }
 
             const StepBucketKey key{task->entity_id, task->seq, task->due_bucket};
@@ -341,6 +339,29 @@ Status StateField::join_slab_impl(const FieldSlab& slab, bool defer_capacity_che
                     }
                 } else {
                     insert_revoke(key, norm);
+                }
+            }
+        }
+    }
+
+    // Phase 3c: Absorb unassigned known_seq carriers strictly for entities that have an
+    // active cursor or surviving unpruned step (during multi-chunk recovery replay,
+    // finish_recovery_replay sweeps orphans once all chunks are joined).
+    for (const auto& record : slab.records) {
+        if (const auto* lease = std::get_if<OwnershipLeaseRecord>(&record)) {
+            if (lease->owner_node_id != kInvalidNodeId) {
+                continue;
+            }
+            for (const auto& entry : lease->known_seq_vector) {
+                if (entry.known_seq == 0ULL) {
+                    continue;
+                }
+                if (!defer_capacity_check && !is_active_entity(entry.entity_id)) {
+                    continue;
+                }
+                auto [it, ins] = carrier_known_seq_.emplace(entry.entity_id, entry.known_seq);
+                if (!ins && entry.known_seq > it->second) {
+                    it->second = entry.known_seq;
                 }
             }
         }
@@ -850,6 +871,14 @@ std::size_t StateField::prune_settled_buckets(BucketId sink_confirmed_gc_waterma
         }
     }
 
+    for (auto it = carrier_known_seq_.begin(); it != carrier_known_seq_.end();) {
+        if (!is_active_entity(it->first)) {
+            it = carrier_known_seq_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+
     return pruned;
 }
 
@@ -1201,6 +1230,13 @@ void StateField::enforce_gc_watermark(BucketId sink_confirmed_gc_watermark) {
         if (by_bucket.empty()) {
             it = coalesce_watermarks_.erase(it);
             erase_coalesce_watermark_key(eid, ckey);
+        } else {
+            ++it;
+        }
+    }
+    for (auto it = carrier_known_seq_.begin(); it != carrier_known_seq_.end();) {
+        if (!is_active_entity(it->first)) {
+            it = carrier_known_seq_.erase(it);
         } else {
             ++it;
         }

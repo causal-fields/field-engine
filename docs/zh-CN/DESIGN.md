@@ -136,9 +136,9 @@
 
 `SyncProtocolConfig` 不存在跳过本地落盘的开关。`prepare_durable_outbound` 无条件执行 `storage.append_slab(slab)` -> `storage.flush_and_sync()` -> MTU 有界认证帧封装（无绕过开关；`appended_out` 区分追加失败与仅同步失败）。节点运行时，任何本地 WAL 追加或 `flush_and_sync` 失败（初始提交、出站 WAL、入站快照/增量、观察者引导或停机刷盘）均触发 fail-stop 并以非零退出，而非继续广播或携带未持久状态运行。存活对端检测超时后对称围栏并接管。不存在存储层跨副本写 Quorum；数据在传播前因本地崩溃或磁盘损毁导致的丢失属于明确披露的物理边界。
 
-### 4.5 质量为 1 的所有权、`+2` 迟滞与在线 GC 水位
+### 4.5 质量为 1 的所有权与在线 GC 水位
 
-- **Mass-1 所有权与移交**：最高 `epoch_gen` 选票下每个活跃桶仅有唯一逻辑所有者；`StateField` 与 `SyncCoordinator` 通过 `absorb_slab_leases` 与 `lease_for` 保持 `bucket_leases_` 对齐。负载再均衡仅在 `source_load >= target_load + 2`（`kRebalanceHysteresisDelta = 2`）时触发。
+- **Mass-1 所有权与移交**：最高 `epoch_gen` 选票下每个活跃桶仅有唯一逻辑所有者；`StateField` 与 `SyncCoordinator` 通过 `absorb_slab_leases` 与 `lease_for` 保持 `bucket_leases_` 对齐。故障切换期间，对端局部状态中的并发接管声明可能短暂重叠，最终由线性一致汇点通过按桶 `epoch_gen` 围栏（及按槽 `try_claim_slot`）完成仲裁。
 - **Suspect/TakingOver/Fenced**：心跳超时标记 `Suspect` 并启动探测；探测超时进入 `TakingOver`（暂扣 GC 推进）；仅在下游汇点完成围栏后由 `confirm_peer_fenced(peer_id)` 标记 `Fenced`。携带严格更新 `boot_id` 重入的对端可被重新接纳。
 - **在线无主连续 GC**：节点周期性在本地封口桶与全部未围栏对端上报之间计算连续水位（绝不跳过未结算桶或未上报成员）。`can_exclude_fenced_peer_from_gc` 仅在已观测到该 `Fenced` 对端存活进展且确认无复制缺口（`contiguous_rx_seq >= highest_observed_seq` 且无待处理乱序序号）时才排除该对端；`Alive` 对端必须上报 `ActiveParticipant` 且无缺口，候选水位受 `min_unsettled_bucket - 1` 约束。汇点接受 `advance_gc_watermark` 后，节点裁剪本地状态并推进 `confirmed_gc_watermark_`。
 
@@ -146,7 +146,7 @@
 
 - **守恒池与确定性划分**：即时流、延迟桶与 UTC 周期槽共享 `CMax` 配额。`initial_member_nodes` 排序去重后按 `slot_id % members.size()` 将 `[0, CMax)` 从启动起严格守恒分配。
 - **全序通量与需求轮次**：转移携带 `slot_gen = (round << 16) | to_node_id` 与在持久刷盘前严格自增的逐槽 `slot_handoff_seq`；并半格按 `(slot_gen, slot_handoff_seq)` 词典序取 $\max$。`LocalPermitTurn` 排序需求；接收端忽略陈旧轮次并对已服务轮次去重（含提供方重启后的轮次下限种子）。
-- **迟滞与循环分散**：`min_work_quantum_before_yield = 2` 要求争用槽位在让渡前完成本地执行工作量；`local_idle_confirmed > local_ready_work` 时发生富余让渡。旋转的 `yield_cursor_` 在本地槽位间选择（优先 `executions_since_claim` 最高者），`transfer_peer_cursor_` 在需求对端间给出循环公平顺序。`transfer_idle_slots_to_demands_durable` 原子批处理：追加失败回滚；仅同步失败时保持内存与已追加记录一致且不广播。
+- **迟滞与对称两级分散**：`min_work_quantum_before_yield = 2` 要求争用槽位在让渡前完成本地执行工作量；`local_idle_confirmed > local_ready_work` 时发生富余让渡。旋转的 `yield_cursor_` 在本地槽位间选择（优先 `executions_since_claim` 最高者）。目标对端选择仅依赖本地 `slots_` 与 `transfer_peer_cursor_`：只要存在未围栏且 `wanted_permits > 0` 且在本地 `slots_` 中观测到持有 `0` 个槽位的对端，优先按 `transfer_peer_cursor_` 的循环序选取；在争用让渡（`!has_surplus`）下同样对所有正需求对端严格按循环序选取；仅当 `has_surplus` 且所有正需求对端在本地均已观测到至少 1 个槽位时，才将剩余富余按最大 `wanted_permits` 分配（同值按循环序打破平局）。`transfer_idle_slots_to_demands_durable` 原子批处理：追加失败回滚；仅同步失败时保持内存与已追加记录一致且不广播。
 - **对称无主围栏**：`fence_failed_node` 允许任一存活对端为失效对端名下全部槽位提出严格更高的节点互斥选票与 `slot_handoff_seq`；并发提案仅由单调选票与汇点原子 `try_claim_slot` 仲裁（无 Leader、无确定性单接管方）。`mark_peer_fenced` 清理需求状态；`confirm_slot_claim` 开放已认领槽位本地获取；`release_slot` 始终要求完整 `PermitSlotLease`（含 `lease_id`）。
 
 ---
@@ -167,8 +167,8 @@
 
 1. **形式化验证边界**：Tier 1 推导为代数性质分析；Tier 2–3（`TLC2` 有界穷举与 `TLC2 -simulate`）位于关联 `causal-queue-field` 仓库，具有各自有限边界与单开关负对照。这些 TLA+ 模型与本 C++20 原型之间**不存在机器校验的精化证明**；跨检查器统计指标一致不得宣称为状态图严格同构或逐边等价。
 2. **运行时实测范围**：Tier 4 数据来自 `macOS ARM64 (Apple Clang)` 单机回环运行，以及 `Linux x86_64 (GCC 11.4)` 跨平台编译/测试检查。不构成跨主机广域行为、生产级 SLA、小时级以上长稳压测、真实硬件掉电或超过 `clock_skew_seal_ms` 的大幅度时钟跳变结论。
-3. **线性一致下游汇点前提**：互斥终态需要下游汇点执行按桶围栏、按槽认领与在途保护。仓库内的 `--mode sink` 为围绕 `InMemoryLinearizableSink` 的单进程 TCP 封装，仅用于协议边界验证，并非高可用持久化共识存储。
-4. **本地持久化物理边界**：本地 WAL fail-stop 防止存活对端基于未持久状态继续行动，且不存在跨副本写 Quorum。单节点在本地追加后、传播到对端前发生崩溃或本地磁盘损毁时，该份未复制数据会丢失；此边界如实披露而非掩盖。
-5. **状态规模代价**：实体游标、`CoalesceWatermarkRecord` 与 `known_seq` 向量受活跃实体集约束，常驻实体级状态为 $O(|E_{\text{active}}|)$；桶级记录由 `pi_W` 回收。核心因果安全依赖每个未关闭实体 `O(1)` 的 `settled_seq` 与单调桶围栏；终态历史仅为有界诊断环。
+3. **线性一致下游汇点前提**：互斥终态需要下游汇点执行按桶围栏、按槽认领与在途保护（包括仲裁故障切换期间对端局部接管声明的短暂重叠窗口）。仓库内的 `--mode sink` 为围绕 `InMemoryLinearizableSink` 的单进程 TCP 封装，仅用于协议边界验证，并非高可用持久化共识存储。该参考汇点中的 `settled_seq_` 按不同历史实体保留并随历史实体数增长，而诊断用的 `outcomes_` 与 FIFO 队列在 GC 时以 $O(1)$ 同步清理，严格受 `max_diagnostic_outcomes` 约束（`0 = disabled`）。
+4. **离线自愈与本地持久化物理边界**：临时节点离线、丢包与 TCP 背压通过单调 `FieldSlab` 状态吸收与拉取/中继恢复自动自愈，不依赖任何存储层跨副本写 Quorum；本地 WAL fail-stop 防止存活对端基于未持久状态继续行动。仅当单节点在本地追加后、传播到对端前发生崩溃或本地磁盘损毁时，该份未复制数据会丢失；此物理边界如实披露而非掩盖。
+5. **状态规模代价与安全实体遗忘契约**：实体游标与活跃实体的 `known_seq` 载体属于实体级常驻状态 $O(|E_{\text{active}}|)$（已退休或未知实体的孤儿无归属载体会被拒绝并清扫）；`CoalesceWatermarkRecord` 见证属于**桶级**状态 $O(|K_{\text{active\_groups}}| \cdot |B_{\text{unpruned\_touched}}|)$，在 `confirmed_gc_watermark` 越过 `witness_due_bucket` 后由 `pi_W` 回收。安全实体遗忘（`close_entity` + TTL 宽限期）依赖“已封口实体分叉永不复用、新变更开启新实体/分叉代际”的契约并结合本地视界拒绝；`close_entity` 为库级原语，多进程演示运行器（`field_engine_node`）保持 `closed = false`。核心因果安全依赖每个未关闭实体 `O(1)` 的 `settled_seq` 与单调桶围栏；终态历史仅为有界诊断环。
 6. **时间与故障假设**：纯 UTC 单调时间戳、有界时钟偏斜 $|\Delta t| < \Delta_{\text{seal}}$（默认 250 ms）、单节点故障预算，且不防拜占庭节点；不做本地时区/夏令时解析，不引入任意年份区间预设。
 7. **显式非目标**：不作为通用消息队列、日志总线、分布式 SQL/时序数据库、跨广域强一致存储或任何现有中间件的替代品；不包含 Web 控制台、协议代理或脚本插件运行时；在缺乏线性一致下游汇点时不宣称端到端精确一次外部副作用。

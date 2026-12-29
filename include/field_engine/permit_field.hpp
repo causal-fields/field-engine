@@ -159,12 +159,11 @@ private:
         bool in_flight{false};
         uint64_t active_lease_id{0};
         bool sink_claim_confirmed{false};
-        UtcMs acquired_utc_ms{0};
         uint32_t executions_since_claim{0U};
     };
 
     void apply_flux_locked(const PermitFluxRecord& flux);
-    [[nodiscard]] std::optional<NodeId> select_demand_target_locked() const;
+    [[nodiscard]] std::optional<NodeId> select_demand_target_locked(bool has_surplus) const;
     [[nodiscard]] Result<PermitFluxRecord> transfer_one_idle_slot_locked(
         uint32_t local_ready_work,
         bool* was_surplus_out = nullptr);

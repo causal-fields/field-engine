@@ -2093,6 +2093,18 @@ private:
 };
 
 int run_node_mode(const NodeOptions& opts) {
+    constexpr std::size_t kMinNodeMtuBytes = sizeof(UdpFrameHeader) + 128U;
+    constexpr std::size_t kMaxUdpIpv4PayloadBytes = 65507U;
+    const std::size_t max_node_mtu_bytes =
+        (opts.transport == PeerTransportMode::Udp) ? kMaxUdpIpv4PayloadBytes
+                                                   : PeerMeshTransport::kMaxTcpFrameLen;
+    if (opts.mtu < kMinNodeMtuBytes || opts.mtu > max_node_mtu_bytes) {
+        std::cerr << "Invalid --mtu for "
+                  << (opts.transport == PeerTransportMode::Udp ? "udp" : "tcp")
+                  << " transport (must be in [" << kMinNodeMtuBytes << ", "
+                  << max_node_mtu_bytes << "])\n";
+        return 2;
+    }
     if (!is_valid_ballot_node_id(opts.node_id)) {
         std::cerr << "Invalid --node-id (must be in [1, 65535])\n";
         return 2;
@@ -2103,13 +2115,6 @@ int run_node_mode(const NodeOptions& opts) {
     }
     if (!opts.in_memory && opts.storage_dir.empty()) {
         std::cerr << "Either --storage <dir> or --in-memory is required\n";
-        return 2;
-    }
-    constexpr std::size_t kMinNodeMtuBytes = sizeof(UdpFrameHeader) + 128U;
-    constexpr std::size_t kMaxNodeMtuBytes = PeerMeshTransport::kMaxTcpFrameLen;
-    if (opts.mtu < kMinNodeMtuBytes || opts.mtu > kMaxNodeMtuBytes) {
-        std::cerr << "Invalid --mtu (must be in [" << kMinNodeMtuBytes << ", "
-                  << kMaxNodeMtuBytes << "])\n";
         return 2;
     }
 
@@ -2424,17 +2429,12 @@ int run_node_mode(const NodeOptions& opts) {
     // Track locally known fenced buckets so stale owners don't spin.
     std::unordered_set<BucketId> fenced_away_buckets;
     struct PendingFenceTakeover {
-        NodeId target_peer{kInvalidNodeId};
-        std::vector<NodeId> alive_nodes{};
         std::vector<OwnershipLeaseRecord> handoffs{};
         std::vector<PermitFluxRecord> reclaimed{};
         std::unordered_set<BucketId> fenced_buckets{};
         std::unordered_set<BucketId> superseded_buckets{};
         std::unordered_set<SlotId> claimed_slots{};
         std::unordered_set<SlotId> superseded_slots{};
-        bool batches_built{false};
-        std::vector<FieldSlab> pending_batches{};
-        std::size_t committed_batches{0U};
     };
     std::unordered_map<NodeId, PendingFenceTakeover> pending_fence_takeovers_;
     std::unordered_map<EntityId, SeqNo> local_next_seq;
@@ -2461,24 +2461,6 @@ int run_node_mode(const NodeOptions& opts) {
             auto& s = local_next_seq[kv.entity_id];
             if (kv.known_seq > s) {
                 s = kv.known_seq;
-            }
-        }
-        for (const auto& t : state.unsettled_tasks()) {
-            auto& s = local_next_seq[t.entity_id];
-            if (t.seq > s) {
-                s = t.seq;
-            }
-        }
-        for (const auto& r : state.unsettled_revokes()) {
-            auto& s = local_next_seq[r.entity_id];
-            if (r.target_seq > s) {
-                s = r.target_seq;
-            }
-        }
-        for (const auto& c : state.active_cursors()) {
-            auto& s = local_next_seq[c.entity_id];
-            if (c.settled_seq > s) {
-                s = c.settled_seq;
             }
         }
     };
@@ -2763,13 +2745,17 @@ int run_node_mode(const NodeOptions& opts) {
 
         bool has_unsettled = false;
         BucketId min_unsettled = std::numeric_limits<BucketId>::max();
+        uint64_t unsettled_task_count = 0ULL;
         for (const auto& t : state.unsettled_tasks()) {
             has_unsettled = true;
+            ++unsettled_task_count;
             min_unsettled = std::min(min_unsettled, t.due_bucket);
             highest_observed_bucket = std::max(highest_observed_bucket, t.due_bucket);
         }
+        uint64_t unsettled_revoke_count = 0ULL;
         for (const auto& r : state.unsettled_revokes()) {
             has_unsettled = true;
+            ++unsettled_revoke_count;
             min_unsettled = std::min(min_unsettled, r.target_due_bucket);
             highest_observed_bucket = std::max(highest_observed_bucket, r.target_due_bucket);
         }
@@ -2831,8 +2817,8 @@ int run_node_mode(const NodeOptions& opts) {
         hb.state_digest =
             (hb.latest_local_slab_seq * 0x9E3779B97F4A7C15ULL) ^
             (hb.confirmed_gc_watermark * 0xBF58476D1CE4E5B9ULL) ^
-            (static_cast<uint64_t>(state.unsettled_tasks().size()) << 32U) ^
-            static_cast<uint64_t>(state.unsettled_revokes().size());
+            (unsettled_task_count << 32U) ^
+            unsettled_revoke_count;
         return hb;
     };
 
@@ -3539,18 +3525,6 @@ int run_node_mode(const NodeOptions& opts) {
                 (void)sync.evict_expired_fragments(utc_now);
             }
 
-            std::vector<NodeId> alive_nodes;
-            alive_nodes.push_back(opts.node_id);
-            for (const auto& p : opts.peers) {
-                const PeerHealthState hs = sync.peer_health(p.node_id);
-                if (hs == PeerHealthState::Alive || hs == PeerHealthState::Suspect) {
-                    alive_nodes.push_back(p.node_id);
-                }
-            }
-            std::sort(alive_nodes.begin(), alive_nodes.end());
-            alive_nodes.erase(std::unique(alive_nodes.begin(), alive_nodes.end()),
-                              alive_nodes.end());
-
             // Process active in-flight takeovers alongside newly timed-out TakingOver peers
             // and any late-arriving leases/slots still owned by already-Fenced peers.
             std::vector<NodeId> takeover_peers;
@@ -3571,7 +3545,7 @@ int run_node_mode(const NodeOptions& opts) {
                         fenced_peers.insert(p.node_id);
                     }
                 }
-                if (!fenced_peers.empty() && !alive_nodes.empty()) {
+                if (!fenced_peers.empty()) {
                     std::unordered_set<NodeId> late_peers;
                     for (const auto& lease : state.all_bucket_leases()) {
                         if (fenced_peers.count(lease.owner_node_id) > 0U) {
@@ -3601,6 +3575,7 @@ int run_node_mode(const NodeOptions& opts) {
                 return hs == PeerHealthState::TakingOver || hs == PeerHealthState::Fenced;
             };
 
+            const std::array<NodeId, 1> local_alive{opts.node_id};
             for (const NodeId peer_id : takeover_peers) {
                 auto pending_it = pending_fence_takeovers_.find(peer_id);
                 if (pending_it == pending_fence_takeovers_.end()) {
@@ -3612,15 +3587,13 @@ int run_node_mode(const NodeOptions& opts) {
                         }
                     }
                     PendingFenceTakeover plan{};
-                    plan.target_peer = peer_id;
-                    plan.alive_nodes = alive_nodes;
                     plan.handoffs =
                         sync.build_fence_handoff(peer_id, my_takeover_buckets, state);
 
                     PermitField staged_permits(pf_cfg);
                     (void)staged_permits.absorb_flux_batch(permits.snapshot_flux_records());
                     plan.reclaimed =
-                        staged_permits.fence_failed_node(peer_id, alive_nodes, utc_now);
+                        staged_permits.fence_failed_node(peer_id, local_alive, utc_now);
 
                     if (sync.peer_health(peer_id) == PeerHealthState::Fenced &&
                         plan.handoffs.empty() && plan.reclaimed.empty()) {
@@ -3726,44 +3699,39 @@ int run_node_mode(const NodeOptions& opts) {
                 // Step 4: Build MTU-bounded FenceNotice batches (unassigned known_seq carriers +
                 // confirmed bucket handoffs + confirmed reclaimed permit fluxes) and commit each
                 // batch independently: persist -> apply -> broadcast.
-                if (!pending.batches_built) {
-                    std::vector<OwnershipLeaseRecord> confirmed_handoffs;
-                    confirmed_handoffs.reserve(pending.fenced_buckets.size());
-                    for (const auto& h : pending.handoffs) {
-                        if (pending.fenced_buckets.count(h.bucket_id) > 0U) {
-                            confirmed_handoffs.push_back(h);
-                        }
+                std::vector<FieldSlab> fence_batches;
+                std::vector<OwnershipLeaseRecord> confirmed_handoffs;
+                confirmed_handoffs.reserve(pending.fenced_buckets.size());
+                for (const auto& h : pending.handoffs) {
+                    if (pending.fenced_buckets.count(h.bucket_id) > 0U) {
+                        confirmed_handoffs.push_back(h);
                     }
-                    std::vector<PermitFluxRecord> confirmed_reclaimed;
-                    confirmed_reclaimed.reserve(pending.claimed_slots.size());
-                    for (const auto& rf : pending.reclaimed) {
-                        if (pending.claimed_slots.count(rf.slot_id) > 0U) {
-                            confirmed_reclaimed.push_back(rf);
-                        }
+                }
+                std::vector<PermitFluxRecord> confirmed_reclaimed;
+                confirmed_reclaimed.reserve(pending.claimed_slots.size());
+                for (const auto& rf : pending.reclaimed) {
+                    if (pending.claimed_slots.count(rf.slot_id) > 0U) {
+                        confirmed_reclaimed.push_back(rf);
                     }
-                    if (!confirmed_handoffs.empty() || !confirmed_reclaimed.empty()) {
-                        auto batches_res = sync.build_mtu_bounded_fence_slabs(
-                            confirmed_handoffs, confirmed_reclaimed, state, HorizonLane::Near,
-                            utc_now);
-                        if (!batches_res.ok()) {
-                            ++metrics.fence_takeover_retries;
-                            continue;
-                        }
-                        pending.pending_batches = std::move(batches_res.value);
+                }
+                if (!confirmed_handoffs.empty() || !confirmed_reclaimed.empty()) {
+                    auto batches_res = sync.build_mtu_bounded_fence_slabs(
+                        confirmed_handoffs, confirmed_reclaimed, state, HorizonLane::Near,
+                        utc_now);
+                    if (!batches_res.ok()) {
+                        ++metrics.fence_takeover_retries;
+                        continue;
                     }
-                    pending.batches_built = true;
+                    fence_batches = std::move(batches_res.value);
                 }
 
-                bool all_batches_committed = true;
-                while (pending.committed_batches < pending.pending_batches.size()) {
-                    FieldSlab& batch = pending.pending_batches[pending.committed_batches];
+                for (FieldSlab& batch : fence_batches) {
                     batch.header.created_utc_ms = utc_now;
                     std::vector<std::vector<uint8_t>> batch_frames;
                     bool appended = false;
                     const Status pst = persist_outbound_slab(
                         batch, UdpMessageKind::FenceNotice, batch_frames, appended);
                     if (!pst.ok()) {
-                        all_batches_committed = false;
                         break;
                     }
                     (void)state.join_slab(batch);
@@ -3782,14 +3750,9 @@ int run_node_mode(const NodeOptions& opts) {
                     if (!batch_frames.empty()) {
                         transport.broadcast_datagrams(batch_frames, metrics);
                     }
-                    ++pending.committed_batches;
                 }
                 if (fatal_exit_code != 0) {
                     break;
-                }
-                if (!all_batches_committed) {
-                    ++metrics.fence_takeover_retries;
-                    continue;
                 }
 
                 // Step 5: All external fencing, slot claims, and durable batches committed;
