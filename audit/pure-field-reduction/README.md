@@ -82,3 +82,9 @@ CXX=g++ python3 audit/pure-field-reduction/run.py --observe
 - [ ] 成功复现 E1 后，对 E2 明确是否要求封口范围内的确定裁决。两者独立验收。
 - [ ] 先做可观察行为不变的删除，再单独评审需要更改协议契约的项目。
 - [ ] 保护每桶围栏、每槽认领、单终态、冷观察者、先同步后发布和 WAL 失败停机。未完成进程级验收时仅报告组件结论。
+
+## 补充审查 · 共享汇点的作用范围
+
+[共享与错误拆分的原型对照](no-shared-sink/README.md)复现同一步两次成功、执行与撤销冲突、槽重复占用、跨桶前驱缺失及提交边界外的效果差异。[下一阶段实验方案](no-shared-sink/PLAN.md)列出不依赖共享服务的候选路径和验收条件。
+
+配套核对可参阅[容量与执行尝试](https://github.com/causal-fields/conservation-field/blob/audit/pure-field-reduction/audit/pure-field-reduction/no-shared-sink/README.md) · [执行与撤销资格](https://github.com/causal-fields/causal-queue-field/blob/audit/pure-field-reduction/audit/pure-field-reduction/no-shared-sink/README.md)。

@@ -1,0 +1,13 @@
+shared distinct-slots E/E replies=Ok,AlreadySettled cursors=1,1 views=E,E
+shared distinct-slots E/R replies=Ok,ConflictExecuted cursors=1,1 views=E,E
+shared same-slot different-entities reclaim=InFlightConflict active=1
+shared same-entity buckets=10,11 step2=Ok right_cursor=2
+split distinct-slots E/E replies=Ok,Ok cursors=1,1 views=E,E
+split distinct-slots E/R replies=Ok,Ok cursors=1,1 views=E,R
+split same-slot different-entities reclaim=Ok active=2
+split same-entity buckets=10,11 step2=PredecessorUnsettled right_cursor=0
+shared hook fence_during_first=0 then=retry replies=Ok,AlreadySettled cursor_before_second=1 hook_calls=1 records=1 outcome=E
+shared hook fence_during_first=0 then=revoke replies=Ok,ConflictExecuted cursor_before_second=1 hook_calls=1 records=1 outcome=E
+shared hook fence_during_first=1 then=retry replies=StaleGeneration,Ok cursor_before_second=0 hook_calls=2 records=1 outcome=E
+shared hook fence_during_first=1 then=revoke replies=StaleGeneration,Ok cursor_before_second=0 hook_calls=1 records=1 outcome=R
+shared disjoint active=2 gc10=InFlightConflict active_after_first=1 gc10_again=Ok cursors=1,1
