@@ -195,11 +195,15 @@ struct SinkServerOptions {
     std::string control_file{};
     std::string stats_out{};
     int64_t duration_sec{0};
+    int64_t bucket_ms{250LL};
+    bool bucket_ms_explicit{false};
 };
 
 struct SinkAuditEntry {
     uint64_t exec_success_count{0};
     uint64_t revoke_success_count{0};
+    std::optional<OutcomeRecord> last_exec_record{};
+    std::optional<OutcomeRecord> last_revoke_record{};
 };
 
 struct SinkAuditSummary {
@@ -285,12 +289,16 @@ std::string handle_sink_command(
             return;
         }
         auto& entry = audit_entries[EntitySeqKey{eid, seq}];
+        const auto rec = sink.query_outcome_record(eid, seq);
         if (outcome == TerminalOutcome::Executed) {
             if (entry.exec_success_count > 0ULL) {
                 ++metrics.duplicate_execution_successes;
             }
             if (entry.exec_success_count == 0ULL && entry.revoke_success_count > 0ULL) {
                 ++metrics.dual_outcome_violations;
+            }
+            if (rec.has_value()) {
+                entry.last_exec_record = rec;
             }
             ++entry.exec_success_count;
         } else {
@@ -299,6 +307,9 @@ std::string handle_sink_command(
             }
             if (entry.revoke_success_count == 0ULL && entry.exec_success_count > 0ULL) {
                 ++metrics.dual_outcome_violations;
+            }
+            if (rec.has_value()) {
+                entry.last_revoke_record = rec;
             }
             ++entry.revoke_success_count;
         }
@@ -440,7 +451,9 @@ std::string handle_sink_command(
             return "ERR bad_args\n";
         }
         const Status st = sink.fence_bucket(bucket_id, new_gen);
-        return "OK " + std::to_string(static_cast<unsigned>(st.code)) + "\n";
+        const auto qgen = sink.query_bucket_gen(bucket_id);
+        return "OK " + std::to_string(static_cast<unsigned>(st.code)) + " " +
+               std::to_string(qgen.ok() ? qgen.value : 0ULL) + "\n";
     }
 
     if (cmd == "ADVANCE_GC") {
@@ -526,6 +539,65 @@ std::string handle_sink_command(
         return oss.str();
     }
 
+    if (cmd == "SETTLED_OUTCOMES") {
+        // One entry per successful terminal outcome; a dual outcome shows as two entries.
+        struct OutcomeLine {
+            EntitySeqKey key{};
+            char outcome{'?'};
+        };
+        std::vector<OutcomeLine> lines;
+        lines.reserve(audit_entries.size());
+        for (const auto& [k, e] : audit_entries) {
+            if (e.exec_success_count > 0ULL) {
+                lines.push_back(OutcomeLine{k, 'E'});
+            }
+            if (e.revoke_success_count > 0ULL) {
+                lines.push_back(OutcomeLine{k, 'R'});
+            }
+        }
+        std::sort(lines.begin(), lines.end(), [](const OutcomeLine& a, const OutcomeLine& b) {
+            if (a.key.entity_id != b.key.entity_id) {
+                return a.key.entity_id < b.key.entity_id;
+            }
+            if (a.key.seq != b.key.seq) {
+                return a.key.seq < b.key.seq;
+            }
+            return a.outcome < b.outcome;
+        });
+        std::ostringstream oss;
+        oss << "OK " << lines.size();
+        for (const auto& l : lines) {
+            std::optional<OutcomeRecord> rec = sink.query_outcome_record(l.key.entity_id, l.key.seq);
+            if (!rec.has_value()) {
+                const auto ait = audit_entries.find(l.key);
+                if (ait != audit_entries.end()) {
+                    rec = (l.outcome == 'E') ? ait->second.last_exec_record
+                                             : ait->second.last_revoke_record;
+                }
+            }
+            const BucketId due = rec.has_value() ? rec->due_bucket : 0ULL;
+            const UtcMs settled_at = rec.has_value() ? rec->settled_at_utc_ms : 0LL;
+            const uint64_t order = rec.has_value() ? rec->settle_order : 0ULL;
+            char kind = '-';
+            if (l.outcome == 'R') {
+                kind = rec.has_value() && rec->revoke_reason == RevokeReason::SupersededByCoalesce
+                           ? 'C'
+                           : 'X';
+            }
+            oss << ' ' << l.key.entity_id << ':' << l.key.seq << ':' << l.outcome << ':' << due
+                << ':' << settled_at << ':' << order << ':' << kind;
+        }
+        oss << '\n';
+        return oss.str();
+    }
+
+    if (cmd == "SINK_ACTIVITY") {
+        std::ostringstream oss;
+        oss << "OK max_concurrent_active=" << sink.max_concurrent_active()
+            << " active=" << sink.active_execution_count() << '\n';
+        return oss.str();
+    }
+
     if (cmd == "SHUTDOWN") {
         shutdown_requested = true;
         return "OK 0\n";
@@ -577,7 +649,10 @@ int run_sink_mode(const SinkServerOptions& opts) {
             "READY " + bind_ep.ip + ":" + std::to_string(bind_ep.port) + "\n");
     }
 
-    InMemoryLinearizableSink sink;
+    int64_t active_bucket_ms = opts.bucket_ms;
+    bool sink_locked = opts.bucket_ms_explicit;
+    auto sink = std::make_unique<InMemoryLinearizableSink>(
+        InMemoryLinearizableSinkConfig{active_bucket_ms, kDefaultClockSkewSealMs});
     SinkServerMetrics metrics{};
     std::unordered_map<EntitySeqKey, SinkAuditEntry, EntitySeqKeyHash> audit_entries;
     std::vector<SinkConn> conns;
@@ -672,8 +747,41 @@ int run_sink_mode(const SinkServerOptions& opts) {
                         line.pop_back();
                     }
                     if (!line.empty()) {
-                        conn.write_buf +=
-                            handle_sink_command(line, sink, metrics, audit_entries, shutdown_requested);
+                        if (line.rfind("CONFIG_BUCKET_MS ", 0U) == 0U) {
+                            ++metrics.rpc_total;
+                            std::istringstream ciss(line);
+                            std::string ccmd;
+                            int64_t req_ms = 0LL;
+                            if (!(ciss >> ccmd >> req_ms) || req_ms <= 0LL) {
+                                conn.write_buf += "ERR bad_args\n";
+                            } else if (req_ms == active_bucket_ms) {
+                                sink_locked = true;
+                                conn.write_buf += "OK 0\n";
+                            } else if (!sink_locked) {
+                                active_bucket_ms = req_ms;
+                                sink_locked = true;
+                                sink = std::make_unique<InMemoryLinearizableSink>(
+                                    InMemoryLinearizableSinkConfig{active_bucket_ms,
+                                                                   kDefaultClockSkewSealMs});
+                                conn.write_buf += "OK 0\n";
+                            } else {
+                                conn.write_buf +=
+                                    "OK " +
+                                    std::to_string(
+                                        static_cast<unsigned>(StatusCode::InvalidArgument)) +
+                                    "\n";
+                            }
+                        } else {
+                            if (line.rfind("CLAIM ", 0U) == 0U ||
+                                line.rfind("EXEC ", 0U) == 0U ||
+                                line.rfind("REVOKE ", 0U) == 0U ||
+                                line.rfind("FENCE ", 0U) == 0U ||
+                                line.rfind("ADVANCE_GC ", 0U) == 0U) {
+                                sink_locked = true;
+                            }
+                            conn.write_buf += handle_sink_command(
+                                line, *sink, metrics, audit_entries, shutdown_requested);
+                        }
                     }
                 }
             }
@@ -716,7 +824,7 @@ int run_sink_mode(const SinkServerOptions& opts) {
     }
     ::close(listen_fd);
 
-    const auto gc_res = sink.query_gc_watermark();
+    const auto gc_res = sink->query_gc_watermark();
     const SinkAuditSummary final_audit = summarize_sink_audit(audit_entries);
     const std::string summary = format_sink_stats_kv(metrics, final_audit, gc_res.value);
     if (!opts.stats_out.empty()) {
@@ -782,6 +890,17 @@ public:
             return true;
         }
         return false;
+    }
+
+    bool configure_bucket_ms(int64_t bucket_ms) {
+        std::string rep;
+        if (!request("CONFIG_BUCKET_MS " + std::to_string(bucket_ms), rep)) {
+            return false;
+        }
+        std::istringstream iss(rep);
+        std::string ok_tok;
+        unsigned code = 0;
+        return static_cast<bool>(iss >> ok_tok >> code) && ok_tok == "OK" && code == 0U;
     }
 
     bool query_gc_watermark(BucketId& out_wm) {
@@ -874,7 +993,8 @@ public:
         return true;
     }
 
-    bool fence_bucket(BucketId bucket_id, EpochGen new_gen, StatusCode& out_code) {
+    bool fence_bucket(BucketId bucket_id, EpochGen new_gen, StatusCode& out_code,
+                      EpochGen* out_observed_gen = nullptr) {
         std::ostringstream oss;
         oss << "FENCE " << bucket_id << ' ' << new_gen;
         std::string rep;
@@ -884,8 +1004,14 @@ public:
         std::istringstream iss(rep);
         std::string ok_tok;
         unsigned code = 0;
+        EpochGen observed_gen = 0ULL;
         if (!(iss >> ok_tok >> code) || ok_tok != "OK") {
             return false;
+        }
+        if (iss >> observed_gen) {
+            if (out_observed_gen != nullptr) {
+                *out_observed_gen = observed_gen;
+            }
         }
         out_code = static_cast<StatusCode>(code);
         return true;
@@ -1164,6 +1290,12 @@ int run_node_mode(const NodeOptions& opts) {
         ::close(udp_fd);
         return 1;
     }
+    if (!sink_client.configure_bucket_ms(opts.bucket_ms)) {
+        std::cerr << "Failed to negotiate sink bucket_ms=" << opts.bucket_ms
+                  << " with sink at " << opts.sink_addr << '\n';
+        ::close(udp_fd);
+        return 1;
+    }
 
     NodeMetrics metrics{};
     const int64_t start_mono = now_mono_ms();
@@ -1171,17 +1303,20 @@ int run_node_mode(const NodeOptions& opts) {
 
     // Startup: disk recovery vs clean initial bootstrap vs strict Cold-Start Observer Guard.
     if (!opts.in_memory) {
+        PermitField recovered_permits(pf_cfg);
+        std::vector<PermitFluxRecord> recovered_fluxes;
         const auto rec = storage->recover([&](const FieldSlab& slab) -> Status {
+            if (slab.header.slab_seq >= next_slab_seq) {
+                next_slab_seq = slab.header.slab_seq + 1ULL;
+            }
             if (const Status st = state.join_slab_for_recovery(slab); !st.ok()) {
                 return st;
             }
             for (const auto& r : slab.records) {
                 if (const auto* flux = std::get_if<PermitFluxRecord>(&r)) {
-                    (void)permits.absorb_flux(*flux);
+                    (void)recovered_permits.absorb_flux(*flux);
+                    recovered_fluxes.push_back(*flux);
                 }
-            }
-            if (slab.header.slab_seq >= next_slab_seq) {
-                next_slab_seq = slab.header.slab_seq + 1ULL;
             }
             return Status::Ok();
         });
@@ -1190,14 +1325,20 @@ int run_node_mode(const NodeOptions& opts) {
             ::close(udp_fd);
             return 1;
         }
-        (void)state.finish_recovery_replay(now_utc_ms());
         if (rec.value.recovered_from_disk && rec.value.slabs_loaded > 0U) {
             BucketId sink_wm = 0ULL;
             (void)sink_client.query_gc_watermark(sink_wm);
-            const Status rst = sync.restore_recovered_state(state, permits, sink_wm);
+            const Status rst =
+                sync.restore_recovered_state(state, recovered_permits, sink_wm, {}, now_utc_ms());
             if (rst.ok()) {
+                for (const auto& flux : recovered_fluxes) {
+                    (void)permits.absorb_flux(flux);
+                }
                 metrics.recovered_from_disk = true;
                 metrics.recovered_slabs = rec.value.slabs_loaded;
+            } else {
+                // Recovery continuity/capacity gate refused activation; fall back to cold Observer.
+                state = StateField(sf_cfg);
             }
         } else if (opts.bootstrap_initial) {
             (void)sync.bootstrap_initial_cluster(0ULL);
@@ -1250,7 +1391,34 @@ int run_node_mode(const NodeOptions& opts) {
     std::unordered_map<EntityId, SeqNo> local_next_seq;
     bool injection_done = (opts.tasks == 0ULL);
     bool ready_written = false;
+    int fatal_exit_code = 0;
 
+    auto seed_local_next_seq = [&]() {
+        for (const auto& t : state.unsettled_tasks()) {
+            auto& s = local_next_seq[t.entity_id];
+            if (t.seq > s) {
+                s = t.seq;
+            }
+        }
+        for (const auto& r : state.unsettled_revokes()) {
+            auto& s = local_next_seq[r.entity_id];
+            if (r.target_seq > s) {
+                s = r.target_seq;
+            }
+        }
+        for (const auto& c : state.active_cursors()) {
+            auto& s = local_next_seq[c.entity_id];
+            if (c.settled_seq > s) {
+                s = c.settled_seq;
+            }
+        }
+    };
+    if (sync.can_participate_in_writes()) {
+        seed_local_next_seq();
+    }
+
+    uint64_t injection_created = 0ULL;
+    std::optional<UtcMs> injection_base_utc;
     auto inject_initial_tasks_if_ready = [&]() {
         if (injection_done) {
             return;
@@ -1261,33 +1429,49 @@ int run_node_mode(const NodeOptions& opts) {
             return;
         }
 
-        const UtcMs base_utc = now_utc_ms();
+        if (!injection_base_utc.has_value()) {
+            injection_base_utc = now_utc_ms();
+        }
+        const UtcMs base_utc = *injection_base_utc;
         const uint64_t entity_count = std::max<uint64_t>(1ULL, opts.entities);
         const std::size_t batch_size = 20U;
-        uint64_t created = 0ULL;
+        uint64_t& created = injection_created;
 
         while (created < opts.tasks) {
+            const UtcMs batch_now = now_utc_ms();
+            const UtcMs sched_utc = std::max(base_utc, batch_now);
+            const SlabSeq batch_slab_seq = next_slab_seq;
+
             FieldSlab slab{};
             slab.header.flags = 0U;  // Incremental submission batch, not a full state snapshot.
             slab.header.origin_node_id = opts.node_id;
             slab.header.lane_id = static_cast<uint8_t>(HorizonLane::Near);
-            slab.header.slab_seq = next_slab_seq++;
-            slab.header.created_utc_ms = base_utc;
+            slab.header.slab_seq = batch_slab_seq;
+            slab.header.created_utc_ms = sched_utc;
 
             std::unordered_set<BucketId> touched_buckets;
+            std::unordered_map<EntityId, SeqNo> batch_seq_updates;
+            uint64_t batch_tasks = 0ULL;
+            uint64_t batch_revokes = 0ULL;
             const uint64_t end_i = std::min<uint64_t>(opts.tasks, created + batch_size);
             for (uint64_t i = created; i < end_i; ++i) {
                 const EntityId eid =
                     static_cast<EntityId>(opts.node_id) * 1000000ULL +
                     opts.entity_offset * 10000ULL +
                     (i % entity_count) + 1ULL;
-                SeqNo& seq_ref = local_next_seq[eid];
-                ++seq_ref;
-                const SeqNo seq = seq_ref;
+                auto sit = batch_seq_updates.find(eid);
+                if (sit == batch_seq_updates.end()) {
+                    const auto cur_it = local_next_seq.find(eid);
+                    const SeqNo base_seq =
+                        (cur_it == local_next_seq.end()) ? 0ULL : cur_it->second;
+                    sit = batch_seq_updates.emplace(eid, base_seq).first;
+                }
+                ++sit->second;
+                const SeqNo seq = sit->second;
 
                 // Stagger delayed buckets slightly ahead of now_utc_ms.
                 const int64_t stagger_ms = opts.delay_ms + static_cast<int64_t>((i % 6ULL) * 120ULL);
-                const BucketId bucket = state.bucket_for_utc_ms(base_utc + stagger_ms);
+                const BucketId bucket = state.bucket_for_utc_ms(sched_utc + stagger_ms);
 
                 TaskRecord task{};
                 task.entity_id = eid;
@@ -1301,7 +1485,7 @@ int run_node_mode(const NodeOptions& opts) {
 
                 slab.records.emplace_back(task);
                 touched_buckets.insert(bucket);
-                ++metrics.tasks_injected;
+                ++batch_tasks;
 
                 if (opts.revoke_pct > 0U && ((i * 37ULL + opts.node_id) % 100ULL) < opts.revoke_pct) {
                     RevokeTombstoneRecord rev{};
@@ -1309,10 +1493,10 @@ int run_node_mode(const NodeOptions& opts) {
                     rev.target_seq = seq;
                     rev.target_task_id = task.task_id;
                     rev.target_due_bucket = bucket;
-                    rev.revoked_at_utc_ms = base_utc;
+                    rev.revoked_at_utc_ms = sched_utc;
                     rev.reason = RevokeReason::ExplicitCancel;
                     slab.records.emplace_back(rev);
-                    ++metrics.revokes_injected;
+                    ++batch_revokes;
                 }
             }
 
@@ -1338,18 +1522,50 @@ int run_node_mode(const NodeOptions& opts) {
 
             if (state.join_slab(slab).ok()) {
                 (void)sync.absorb_slab_leases(slab);
-                auto frames_res = sync.prepare_durable_outbound(*storage, slab, UdpMessageKind::SlabChunk);
-                if (frames_res.ok()) {
-                    broadcast_datagrams(udp_fd, frames_res.value, opts.peers, metrics);
+                auto frames_res =
+                    sync.prepare_durable_outbound(*storage, slab, UdpMessageKind::SlabChunk);
+                if (!frames_res.ok()) {
+                    std::cerr << "fatal: durable persist of local submission batch failed (code="
+                              << static_cast<unsigned>(frames_res.status.code) << ")\n";
+                    fatal_exit_code = 1;
+                    return;
                 }
+                next_slab_seq = batch_slab_seq + 1ULL;
+                for (const auto& [eid, new_seq] : batch_seq_updates) {
+                    local_next_seq[eid] = new_seq;
+                }
+                metrics.tasks_injected += batch_tasks;
+                metrics.revokes_injected += batch_revokes;
+                broadcast_datagrams(udp_fd, frames_res.value, opts.peers, metrics);
             }
             created = end_i;
         }
         injection_done = true;
     };
 
+    auto absorb_peer_permit_fluxes = [&](const FieldSlab& slab) {
+        for (const auto& rec : slab.records) {
+            if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                if (permits.absorb_flux(*pf).ok() && pf->to_node_id == opts.node_id) {
+                    StatusCode code = StatusCode::IoError;
+                    NodeId obs_owner = kInvalidNodeId;
+                    SlotGen obs_gen = 0ULL;
+                    if (sink_client.claim_slot(pf->slot_id, pf->slot_gen, opts.node_id, code,
+                                               obs_owner, obs_gen) &&
+                        code == StatusCode::Ok) {
+                        (void)permits.confirm_slot_claim(pf->slot_id, pf->slot_gen);
+                    }
+                }
+            }
+        }
+    };
+
     // Perform initial injection immediately if already active.
     inject_initial_tasks_if_ready();
+    if (fatal_exit_code != 0) {
+        ::close(udp_fd);
+        return fatal_exit_code;
+    }
 
     if (!opts.ready_file.empty()) {
         write_atomic_file(opts.ready_file, "READY\n");
@@ -1364,9 +1580,14 @@ int run_node_mode(const NodeOptions& opts) {
     int64_t last_sync_mono = 0LL;
     int64_t last_timeout_eval_mono = start_mono;
     int64_t last_observer_probe_mono = start_mono;
+    std::optional<EntityId> last_revoke_entity_cursor{};
+    std::optional<EntityId> last_exec_entity_cursor{};
     std::vector<uint8_t> rx_buf(65536U);
 
     while (g_stop_requested == 0) {
+        if (fatal_exit_code != 0) {
+            break;
+        }
         const int64_t mono_now = now_mono_ms();
         if (opts.duration_sec > 0 && (mono_now - start_mono) >= opts.duration_sec * 1000LL) {
             break;
@@ -1441,65 +1662,81 @@ int run_node_mode(const NodeOptions& opts) {
                             continue;
                         }
 
-                        ObserverBootstrapSnapshot snap{};
                         std::unordered_set<SlotId> seen_slots;
-                        std::map<EntityId, SeqNo> merged_known;
-                        auto record_known_seq = [&](EntityId eid, SeqNo seq) {
-                            if (seq == 0ULL) {
-                                return;
-                            }
-                            auto [it, ins] = merged_known.emplace(eid, seq);
-                            if (!ins && seq > it->second) {
-                                it->second = seq;
-                            }
-                        };
-                        EpochGen max_gen = 0ULL;
-
                         for (const auto& rec : slab.records) {
-                            if (const auto* t = std::get_if<TaskRecord>(&rec)) {
-                                snap.unsettled_tasks.push_back(*t);
-                                record_known_seq(t->entity_id, t->seq);
-                            } else if (const auto* r = std::get_if<RevokeTombstoneRecord>(&rec)) {
-                                snap.unsettled_revokes.push_back(*r);
-                                record_known_seq(r->entity_id, r->target_seq);
-                            } else if (const auto* w = std::get_if<CoalesceWatermarkRecord>(&rec)) {
-                                snap.active_coalesce_watermarks.push_back(*w);
-                                record_known_seq(w->entity_id, w->max_seq);
-                            } else if (const auto* c = std::get_if<EntityCursorRecord>(&rec)) {
-                                snap.active_cursors.push_back(*c);
-                                record_known_seq(c->entity_id, c->settled_seq);
-                            } else if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec)) {
-                                if (l->owner_node_id != kInvalidNodeId) {
-                                    snap.bucket_leases.push_back(*l);
-                                    if (l->epoch_gen > max_gen) {
-                                        max_gen = l->epoch_gen;
-                                    }
-                                }
-                                for (const auto& kv : l->known_seq_vector) {
-                                    record_known_seq(kv.entity_id, kv.known_seq);
-                                }
-                            } else if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
-                                snap.permit_flux_ledger.push_back(*pf);
+                            if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
                                 seen_slots.insert(pf->slot_id);
                             }
                         }
 
                         if (seen_slots.size() == permits.c_max()) {
-                            for (const auto& [eid, kseq] : merged_known) {
-                                snap.known_seq_vector.push_back(EntityKnownSeq{eid, kseq});
-                            }
                             BucketId sink_wm = 0ULL;
                             if (sink_client.query_gc_watermark(sink_wm)) {
+                                ObserverBootstrapSnapshot snap{};
+                                std::map<EntityId, SeqNo> merged_known;
+                                auto record_known_seq = [&](EntityId eid, SeqNo seq) {
+                                    if (seq == 0ULL) {
+                                        return;
+                                    }
+                                    auto [it, ins] = merged_known.emplace(eid, seq);
+                                    if (!ins && seq > it->second) {
+                                        it->second = seq;
+                                    }
+                                };
+                                EpochGen max_gen = 0ULL;
+
+                                for (const auto& rec : slab.records) {
+                                    if (const auto* t = std::get_if<TaskRecord>(&rec)) {
+                                        if (sink_wm > 0ULL && t->due_bucket <= sink_wm) {
+                                            continue;
+                                        }
+                                        snap.unsettled_tasks.push_back(*t);
+                                    } else if (const auto* r = std::get_if<RevokeTombstoneRecord>(&rec)) {
+                                        if (sink_wm > 0ULL && r->target_due_bucket <= sink_wm) {
+                                            continue;
+                                        }
+                                        snap.unsettled_revokes.push_back(*r);
+                                    } else if (const auto* w = std::get_if<CoalesceWatermarkRecord>(&rec)) {
+                                        if (sink_wm > 0ULL && w->witness_due_bucket <= sink_wm) {
+                                            continue;
+                                        }
+                                        snap.active_coalesce_watermarks.push_back(*w);
+                                    } else if (const auto* c = std::get_if<EntityCursorRecord>(&rec)) {
+                                        snap.active_cursors.push_back(*c);
+                                    } else if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec)) {
+                                        if (l->owner_node_id != kInvalidNodeId) {
+                                            if (sink_wm > 0ULL && l->bucket_id <= sink_wm) {
+                                                continue;
+                                            }
+                                            snap.bucket_leases.push_back(*l);
+                                            if (l->epoch_gen > max_gen) {
+                                                max_gen = l->epoch_gen;
+                                            }
+                                        } else {
+                                            for (const auto& kv : l->known_seq_vector) {
+                                                record_known_seq(kv.entity_id, kv.known_seq);
+                                            }
+                                        }
+                                    } else if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                                        snap.permit_flux_ledger.push_back(*pf);
+                                    }
+                                }
+                                for (const auto& [eid, kseq] : merged_known) {
+                                    snap.known_seq_vector.push_back(EntityKnownSeq{eid, kseq});
+                                }
                                 snap.observed_gc_watermark = sink_wm;
                                 snap.observed_epoch_gen = max_gen;
                                 snap.verified_from_cluster_and_sink = true;
-                                const Status bst =
-                                    sync.complete_observer_bootstrap(snap, state, permits);
+                                const Status bst = !opts.in_memory
+                                    ? sync.complete_observer_bootstrap(snap, state, permits,
+                                                                       *storage, slab, utc_now)
+                                    : sync.complete_observer_bootstrap(snap, state, permits, utc_now);
                                 if (bst.ok()) {
                                     metrics.observer_bootstrap_completed = true;
                                     metrics.observer_full_snapshot_verified = true;
                                     metrics.observer_bootstrap_ms = now_mono_ms() - start_mono;
                                     claim_locally_owned_slots(permits, sink_client, opts.node_id);
+                                    seed_local_next_seq();
                                     inject_initial_tasks_if_ready();
                                 }
                             }
@@ -1509,23 +1746,7 @@ int run_node_mode(const NodeOptions& opts) {
                     } else {
                         if (state.join_slab(slab).ok()) {
                             (void)sync.absorb_slab_leases(slab);
-                            for (const auto& rec : slab.records) {
-                                if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
-                                    if (permits.absorb_flux(*pf).ok() &&
-                                        pf->to_node_id == opts.node_id) {
-                                        StatusCode code = StatusCode::IoError;
-                                        NodeId obs_owner = kInvalidNodeId;
-                                        SlotGen obs_gen = 0ULL;
-                                        if (sink_client.claim_slot(pf->slot_id, pf->slot_gen,
-                                                                   opts.node_id, code, obs_owner,
-                                                                   obs_gen) &&
-                                            code == StatusCode::Ok) {
-                                            (void)permits.confirm_slot_claim(pf->slot_id,
-                                                                             pf->slot_gen);
-                                        }
-                                    }
-                                }
-                            }
+                            absorb_peer_permit_fluxes(slab);
                         }
                     }
                 }
@@ -1551,12 +1772,23 @@ int run_node_mode(const NodeOptions& opts) {
         std::vector<EntityCursorRecord> new_cursors;
         std::vector<OwnershipLeaseRecord> new_leases;
 
-        // 1. Settle ready revocations in causal order.
-        const auto revokes = state.collect_settleable_revokes(utc_now, 32U);
+        // 1. Settle ready revocations in causal order (filter by local eligibility BEFORE truncation).
+        const auto revokes = state.collect_settleable_revokes_filtered(
+            utc_now,
+            32U,
+            [&](const RevokeTombstoneRecord& rev) -> bool {
+                if (fenced_away_buckets.count(rev.target_due_bucket) > 0U) {
+                    return false;
+                }
+                const auto lease = state.lease_for(rev.target_due_bucket);
+                if (lease.has_value() && lease->owner_node_id != opts.node_id) {
+                    return false;
+                }
+                return true;
+            },
+            last_revoke_entity_cursor);
         for (const auto& rev : revokes) {
-            if (fenced_away_buckets.count(rev.target_due_bucket) > 0U) {
-                continue;
-            }
+            last_revoke_entity_cursor = rev.entity_id;
             auto lease = state.lease_for(rev.target_due_bucket);
             if (!lease.has_value()) {
                 OwnershipLeaseRecord claimed{};
@@ -1584,7 +1816,8 @@ int run_node_mode(const NodeOptions& opts) {
                 if (cur.ok()) {
                     new_cursors.push_back(cur.value);
                 }
-            } else if (sres.terminal_outcome == TerminalOutcome::Revoked ||
+            } else if (sres.status.code == StatusCode::AlreadySettled ||
+                       sres.terminal_outcome == TerminalOutcome::Revoked ||
                        sres.terminal_outcome == TerminalOutcome::Executed) {
                 auto cur = state.record_settlement(rev.entity_id, rev.target_seq, utc_now);
                 if (cur.ok()) {
@@ -1596,12 +1829,22 @@ int run_node_mode(const NodeOptions& opts) {
             }
         }
 
-        // 2. Execute due tasks owned by this node using conserved permits.
-        const auto due_tasks = state.collect_due_tasks(utc_now, 32U);
+        // 2. Execute due tasks owned by this node using conserved permits (filter BEFORE truncation).
+        const auto due_tasks = state.collect_due_tasks_filtered(
+            utc_now,
+            32U,
+            [&](const TaskRecord& task) -> bool {
+                if (fenced_away_buckets.count(task.due_bucket) > 0U) {
+                    return false;
+                }
+                const auto lease = state.lease_for(task.due_bucket);
+                if (lease.has_value() && lease->owner_node_id != opts.node_id) {
+                    return false;
+                }
+                return true;
+            },
+            last_exec_entity_cursor);
         for (const auto& task : due_tasks) {
-            if (fenced_away_buckets.count(task.due_bucket) > 0U) {
-                continue;
-            }
             auto lease = state.lease_for(task.due_bucket);
             if (!lease.has_value()) {
                 OwnershipLeaseRecord claimed{};
@@ -1619,6 +1862,7 @@ int run_node_mode(const NodeOptions& opts) {
             if (!slot_res.ok()) {
                 break;
             }
+            last_exec_entity_cursor = task.entity_id;
             const PermitSlotLease slot = slot_res.value;
 
             SinkFenceToken fence{};
@@ -1640,7 +1884,8 @@ int run_node_mode(const NodeOptions& opts) {
                 if (cur.ok()) {
                     new_cursors.push_back(cur.value);
                 }
-            } else if (sres.terminal_outcome == TerminalOutcome::Executed ||
+            } else if (sres.status.code == StatusCode::AlreadySettled ||
+                       sres.terminal_outcome == TerminalOutcome::Executed ||
                        sres.terminal_outcome == TerminalOutcome::Revoked) {
                 auto cur = state.record_settlement(task.entity_id, task.seq, utc_now);
                 if (cur.ok()) {
@@ -1673,7 +1918,7 @@ int run_node_mode(const NodeOptions& opts) {
             }
         }
 
-        // 3. Peer timeout evaluation & deterministic fence takeover.
+        // 3. Peer timeout evaluation & leaderless symmetric fence takeover.
         const bool eval_timeouts_now = (mono_now - last_timeout_eval_mono >= 250LL);
         if (eval_timeouts_now || !pending_fence_takeovers_.empty()) {
             if (eval_timeouts_now) {
@@ -1685,29 +1930,68 @@ int run_node_mode(const NodeOptions& opts) {
             std::vector<NodeId> alive_nodes;
             alive_nodes.push_back(opts.node_id);
             for (const auto& p : opts.peers) {
-                const auto health = sync.peer_health(p.node_id);
-                if (health == PeerHealthState::Alive || health == PeerHealthState::Suspect) {
+                const PeerHealthState hs = sync.peer_health(p.node_id);
+                if (hs == PeerHealthState::Alive || hs == PeerHealthState::Suspect) {
                     alive_nodes.push_back(p.node_id);
                 }
             }
             std::sort(alive_nodes.begin(), alive_nodes.end());
+            alive_nodes.erase(std::unique(alive_nodes.begin(), alive_nodes.end()),
+                              alive_nodes.end());
 
-            // Process every active pending takeover on every tick (even if the peer resumed
-            // heartbeats mid-takeover) alongside any newly timed-out TakingOver peers.
+            // Process active in-flight takeovers alongside newly timed-out TakingOver peers
+            // and any late-arriving leases/slots still owned by already-Fenced peers.
             std::vector<NodeId> takeover_peers;
             takeover_peers.reserve(pending_fence_takeovers_.size() + opts.peers.size());
             for (const auto& [pending_peer_id, _] : pending_fence_takeovers_) {
                 takeover_peers.push_back(pending_peer_id);
             }
             if (eval_timeouts_now) {
+                std::unordered_set<NodeId> fenced_peers;
                 for (const auto& p : opts.peers) {
-                    if (sync.peer_health(p.node_id) == PeerHealthState::TakingOver &&
-                        pending_fence_takeovers_.count(p.node_id) == 0U) {
+                    const PeerHealthState hs = sync.peer_health(p.node_id);
+                    if (pending_fence_takeovers_.count(p.node_id) > 0U) {
+                        continue;
+                    }
+                    if (hs == PeerHealthState::TakingOver) {
                         takeover_peers.push_back(p.node_id);
+                    } else if (hs == PeerHealthState::Fenced) {
+                        fenced_peers.insert(p.node_id);
+                    }
+                }
+                if (!fenced_peers.empty() && !alive_nodes.empty()) {
+                    std::unordered_set<NodeId> late_peers;
+                    for (const auto& lease : state.all_bucket_leases()) {
+                        if (fenced_peers.count(lease.owner_node_id) > 0U &&
+                            alive_nodes[static_cast<std::size_t>(
+                                lease.bucket_id % alive_nodes.size())] == opts.node_id) {
+                            late_peers.insert(lease.owner_node_id);
+                        }
+                    }
+                    for (const auto& flux : permits.snapshot_flux_records()) {
+                        if (fenced_peers.count(flux.to_node_id) > 0U &&
+                            alive_nodes[static_cast<std::size_t>(
+                                flux.slot_id % alive_nodes.size())] == opts.node_id) {
+                            late_peers.insert(flux.to_node_id);
+                        }
+                    }
+                    for (const NodeId lp : late_peers) {
+                        takeover_peers.push_back(lp);
                     }
                 }
             }
             std::sort(takeover_peers.begin(), takeover_peers.end());
+
+            auto is_dead_or_self = [&](NodeId holder, NodeId target_peer) -> bool {
+                if (holder == kInvalidNodeId) {
+                    return false;
+                }
+                if (holder == opts.node_id || holder == target_peer) {
+                    return true;
+                }
+                const PeerHealthState hs = sync.peer_health(holder);
+                return hs == PeerHealthState::TakingOver || hs == PeerHealthState::Fenced;
+            };
 
             for (const NodeId peer_id : takeover_peers) {
                 auto pending_it = pending_fence_takeovers_.find(peer_id);
@@ -1734,24 +2018,40 @@ int run_node_mode(const NodeOptions& opts) {
                     plan.reclaimed =
                         staged_permits.fence_failed_node(peer_id, alive_nodes, utc_now);
 
-                    // Persist before attempting any external sink fence_bucket/claim_slot RPC
+                    if (sync.peer_health(peer_id) == PeerHealthState::Fenced &&
+                        plan.handoffs.empty() && plan.reclaimed.empty()) {
+                        continue;
+                    }
+
+                    // Track the plan before any external sink fence_bucket/claim_slot RPC
                     // so partial fencing is driven to completion even if heartbeats resume.
                     pending_it = pending_fence_takeovers_.emplace(peer_id, std::move(plan)).first;
                 }
                 PendingFenceTakeover& pending = pending_it->second;
 
-                // Step 2: Fence every target bucket on LinearizableSink; retry on transient failure
-                // without duplicating buckets already fenced on earlier attempts.
+                // Step 2: Fence every target bucket on LinearizableSink; bump ballot above
+                // dead-fencer stale generations so crashed fencers never wedge a bucket.
                 bool all_buckets_fenced = true;
-                for (const auto& h : pending.handoffs) {
+                for (auto& h : pending.handoffs) {
                     if (pending.fenced_buckets.count(h.bucket_id) > 0U ||
                         pending.superseded_buckets.count(h.bucket_id) > 0U) {
                         continue;
                     }
                     StatusCode fcode = StatusCode::IoError;
-                    if (!sink_client.fence_bucket(h.bucket_id, h.epoch_gen, fcode)) {
+                    EpochGen observed_gen = 0ULL;
+                    if (!sink_client.fence_bucket(h.bucket_id, h.epoch_gen, fcode, &observed_gen)) {
                         all_buckets_fenced = false;
                         break;
+                    }
+                    if (fcode == StatusCode::StaleGeneration && observed_gen > 0ULL &&
+                        is_dead_or_self(ballot_owner(observed_gen), peer_id)) {
+                        h.epoch_gen = next_ballot_above(observed_gen, opts.node_id);
+                        observed_gen = 0ULL;
+                        if (!sink_client.fence_bucket(h.bucket_id, h.epoch_gen, fcode,
+                                                      &observed_gen)) {
+                            all_buckets_fenced = false;
+                            break;
+                        }
                     }
                     if (fcode == StatusCode::Ok) {
                         pending.fenced_buckets.insert(h.bucket_id);
@@ -1771,10 +2071,10 @@ int run_node_mode(const NodeOptions& opts) {
                     continue;
                 }
 
-                // Step 3: Claim every reclaimed permit slot on LinearizableSink; retry on transient
-                // failure without duplicating slots already claimed on earlier attempts.
+                // Step 3: Claim every reclaimed permit slot on LinearizableSink; bump ballot
+                // above dead-fencer stale slot generations.
                 bool all_slots_claimed = true;
-                for (const auto& rf : pending.reclaimed) {
+                for (auto& rf : pending.reclaimed) {
                     if (pending.claimed_slots.count(rf.slot_id) > 0U ||
                         pending.superseded_slots.count(rf.slot_id) > 0U) {
                         continue;
@@ -1786,6 +2086,17 @@ int run_node_mode(const NodeOptions& opts) {
                                                 ccode, obs_owner, obs_gen)) {
                         all_slots_claimed = false;
                         break;
+                    }
+                    if (ccode == StatusCode::StaleGeneration && obs_gen > 0ULL &&
+                        is_dead_or_self(obs_owner, peer_id)) {
+                        rf.slot_gen = next_ballot_above(obs_gen, opts.node_id);
+                        obs_owner = kInvalidNodeId;
+                        obs_gen = 0ULL;
+                        if (!sink_client.claim_slot(rf.slot_id, rf.slot_gen, opts.node_id,
+                                                    ccode, obs_owner, obs_gen)) {
+                            all_slots_claimed = false;
+                            break;
+                        }
                     }
                     if (ccode == StatusCode::Ok) {
                         pending.claimed_slots.insert(rf.slot_id);
@@ -1801,7 +2112,8 @@ int run_node_mode(const NodeOptions& opts) {
                     continue;
                 }
 
-                // Step 4: Persist + fsync FenceNotice slab BEFORE applying/confirming/broadcasting.
+                // Step 4: Persist + fsync the confirmed FenceNotice (flags = 0) carrying
+                // ONLY sink-confirmed buckets and slots BEFORE applying/broadcasting.
                 if (!pending.durable_prepared) {
                     FieldSlab fence_slab{};
                     fence_slab.header.flags = 0U;
@@ -1859,13 +2171,14 @@ int run_node_mode(const NodeOptions& opts) {
                     }
                 }
                 if (sync.peer_health(peer_id) == PeerHealthState::TakingOver &&
-                    pending.superseded_slots.empty()) {
+                    pending.superseded_slots.empty() && !pending.alive_nodes.empty()) {
                     (void)permits.fence_failed_node(peer_id, pending.alive_nodes, utc_now);
                 }
                 if (!pending.outbound_frames.empty()) {
                     broadcast_datagrams(udp_fd, pending.outbound_frames, opts.peers, metrics);
                 }
-                if (sync.confirm_peer_fenced(peer_id).ok()) {
+                const bool newly_fenced = (sync.peer_health(peer_id) != PeerHealthState::Fenced);
+                if (sync.confirm_peer_fenced(peer_id).ok() && newly_fenced) {
                     ++metrics.peers_fenced;
                 }
                 pending_fence_takeovers_.erase(pending_it);
@@ -1895,6 +2208,9 @@ int run_node_mode(const NodeOptions& opts) {
 
     (void)storage->flush_and_sync();
     ::close(udp_fd);
+    if (fatal_exit_code != 0) {
+        return fatal_exit_code;
+    }
 
     std::ostringstream oss;
     oss << "node_id=" << opts.node_id << '\n'
@@ -2051,6 +2367,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--bucket-ms") {
             if (!require_arg(i, val)) return 2;
             if (!parse_i64(val, node_opts.bucket_ms) || node_opts.bucket_ms <= 0LL) return 2;
+            sink_opts.bucket_ms = node_opts.bucket_ms;
+            sink_opts.bucket_ms_explicit = true;
         } else if (arg == "--delay-ms") {
             if (!require_arg(i, val)) return 2;
             if (!parse_i64(val, node_opts.delay_ms) || node_opts.delay_ms < 0LL) return 2;

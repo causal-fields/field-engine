@@ -3,7 +3,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <type_traits>
 #include <unordered_map>
@@ -248,7 +250,18 @@ public:
     // promoting role_state_ to ActiveParticipant.
     [[nodiscard]] Status complete_observer_bootstrap(const ObserverBootstrapSnapshot& snapshot,
                                                      StateField& state,
-                                                     PermitField& permits);
+                                                     PermitField& permits,
+                                                     UtcMs now_utc_ms = 0LL);
+    // Persist-before-visible variant: after validation and the staged join succeed, appends
+    // source_slab and runs storage.flush_and_sync() BEFORE absorbing permits, committing live
+    // state or promoting the role. On any storage error the error is returned and state,
+    // permits and role_state_ are left untouched.
+    [[nodiscard]] Status complete_observer_bootstrap(const ObserverBootstrapSnapshot& snapshot,
+                                                     StateField& state,
+                                                     PermitField& permits,
+                                                     StorageBackend& storage,
+                                                     const FieldSlab& source_slab,
+                                                     UtcMs now_utc_ms = 0LL);
 
     // Inject durable state recovered from SlabFileBackend::recover(...) into SyncCoordinator
     // (when start_as_observer == false after replaying all disk slabs into StateField and
@@ -261,12 +274,14 @@ public:
     [[nodiscard]] Status restore_recovered_state(
         StateField& state,
         BucketId sink_confirmed_gc_watermark,
-        std::span<const EntityCursorRecord> authoritative_cursors = {});
+        std::span<const EntityCursorRecord> authoritative_cursors = {},
+        UtcMs now_utc_ms = 0LL);
     [[nodiscard]] Status restore_recovered_state(
         StateField& state,
         const PermitField& permits,
         BucketId sink_confirmed_gc_watermark,
-        std::span<const EntityCursorRecord> authoritative_cursors = {});
+        std::span<const EntityCursorRecord> authoritative_cursors = {},
+        UtcMs now_utc_ms = 0LL);
 
     // Register a known cluster member so GC cannot advance until it reports or is Fenced.
     [[nodiscard]] Status register_cluster_member(NodeId peer_id);
@@ -331,6 +346,14 @@ public:
     void record_peer_unsettled_bound(NodeId peer_id,
                                      const PeerUnsettledBoundReport& report);
 
+    // Seal local new-write admission monotonically up to now_utc_ms and build a
+    // self-consistent PeerUnsettledBoundReport for peer GC watermark aggregation.
+    // Returns ObserverColdStart when the coordinator is not yet an ActiveParticipant.
+    [[nodiscard]] Result<PeerUnsettledBoundReport> build_local_unsettled_bound_report(
+        StateField& local_state,
+        UtcMs now_utc_ms,
+        uint64_t report_seq) const noexcept;
+
     // Aggregate local and all un-fenced peers' unsettled lower bounds to compute the
     // highest contiguous, globally settled bucket watermark (never jumps over any
     // unsettled bucket or any un-fenced peer whose lower bound has not been reported).
@@ -356,11 +379,17 @@ private:
         std::optional<BucketId> min_unsettled_bucket{};
     };
 
+    [[nodiscard]] std::vector<std::vector<uint8_t>> frame_encoded_slab(
+        const std::vector<uint8_t>& encoded,
+        uint16_t frag_count,
+        UdpMessageKind kind);
+
     [[nodiscard]] Status restore_recovered_state_impl(
         StateField& state,
         const PermitField* permits,
         BucketId sink_confirmed_gc_watermark,
-        std::span<const EntityCursorRecord> authoritative_cursors);
+        std::span<const EntityCursorRecord> authoritative_cursors,
+        UtcMs now_utc_ms);
 
     SyncProtocolConfig config_{};
     NodeRoleState role_state_{NodeRoleState::ColdStartObserver};
@@ -372,6 +401,31 @@ private:
     std::unordered_map<NodeId, PeerTracker> peers_{};
     std::unordered_set<NodeId> cluster_members_{};
     FragmentReassemblyTable reassembly_table_{};
+
+    [[nodiscard]] Status complete_observer_bootstrap_impl(const ObserverBootstrapSnapshot& snapshot,
+                                                          StateField& state,
+                                                          PermitField& permits,
+                                                          StorageBackend* storage,
+                                                          const FieldSlab* source_slab,
+                                                          UtcMs now_utc_ms);
 };
+
+// Durable-intent barrier for externally visible actions (e.g. fence takeover):
+// persists intent_slab through the non-bypassable prepare_durable_outbound fsync path and
+// invokes external_action ONLY after persistence succeeded. On failure external_action
+// is never invoked and the persistence status is returned unchanged.
+template <typename ExternalAction>
+[[nodiscard]] Result<std::vector<std::vector<uint8_t>>> persist_intent_then(
+    SyncCoordinator& sync,
+    StorageBackend& storage,
+    const FieldSlab& intent_slab,
+    UdpMessageKind kind,
+    ExternalAction&& external_action) {
+    auto frames = sync.prepare_durable_outbound(storage, intent_slab, kind);
+    if (frames.ok()) {
+        external_action();
+    }
+    return frames;
+}
 
 }  // namespace field_engine

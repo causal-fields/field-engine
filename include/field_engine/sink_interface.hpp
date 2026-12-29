@@ -1,10 +1,12 @@
 #pragma once
 
+#include <deque>
 #include <functional>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 #include "field_engine/field_slab.hpp"
 #include "field_engine/types.hpp"
@@ -37,6 +39,10 @@ struct SinkFenceToken {
     BucketId bucket_id{0};
     SlotId permit_slot_id{0};
     SlotGen permit_slot_gen{0};
+    // Strictly positive ticket returned by begin_execute. complete_execute and
+    // abort_execute MUST present the exact ticket of the registered in-flight entry;
+    // 0 (no ticket) or a mismatch is rejected and leaves the active entry intact.
+    uint64_t execution_ticket = 0;
 };
 
 // Per-slot linearizable state tracked atomically by the downstream sink.
@@ -64,6 +70,38 @@ struct SinkArbitrationResult {
     BucketId observed_sink_gc_watermark{0};
     SlotGen observed_slot_gen{0};
     SeqNo observed_settled_seq{0};
+    uint64_t execution_ticket = 0;
+};
+
+// In-flight execution registered by begin_execute for one (entity_id, seq) key.
+// complete_execute re-validates this entry against the CURRENT per-bucket fence, so an
+// execution begun under an older owner generation can never settle after a newer
+// owner fenced the same bucket (single-bucket scope: other buckets are untouched).
+struct ActiveExecutionEntry {
+    BucketId bucket_id{0};
+    NodeId owner_node_id{kInvalidNodeId};
+    EpochGen owner_gen{0};
+    SlotId permit_slot_id{0};
+    SlotGen permit_slot_gen{0};
+    uint64_t ticket_id{0};
+    UtcMs begun_at_utc_ms{0};
+};
+
+// Terminal outcome of one (entity_id, seq) key as recorded by the sink.
+struct OutcomeRecord {
+    TerminalOutcome outcome{TerminalOutcome::Pending};
+    BucketId due_bucket{0};
+    UtcMs settled_at_utc_ms{0};
+    // Sink-local linearization index of the settling step (1-based). Unlike node-supplied
+    // timestamps it totally orders settlements without relying on clocks.
+    uint64_t settle_order{0};
+    // Reason carried by the admitted revoke; Unspecified for executions.
+    RevokeReason revoke_reason{RevokeReason::Unspecified};
+};
+
+struct SettledOutcomeEntry {
+    EntitySeqKey key{};
+    OutcomeRecord record{};
 };
 
 // Linearizable downstream sink contract responsible for:
@@ -126,10 +164,19 @@ public:
     [[nodiscard]] virtual Result<SinkSlotState> query_slot_state(SlotId slot_id) const = 0;
 };
 
+struct InMemoryLinearizableSinkConfig {
+    int64_t bucket_width_ms{1000LL};
+    int64_t clock_skew_seal_ms{kDefaultClockSkewSealMs};
+    // Bounded diagnostic outcome ring capacity (0 = unbounded). Core safety depends
+    // solely on settled_seq_, never on outcomes_ retention.
+    std::size_t max_diagnostic_outcomes{65536U};
+};
+
 // Thread-safe in-memory linearizable sink reference implementation enforcing:
 //   - Valid node-disjoint ballot IDs (rejecting kInvalidNodeId = 0 and > 0xFFFF)
 //   - Per-bucket fencing generations (reclaimed <= sink_gc_watermark)
 //   - Per-slot atomic ownership claims with single-slot InFlightConflict isolation
+//   - Bucket maturity gating on execution and ExplicitCancel/Unspecified revocations
 //   - In-flight execution protection against concurrent revocation (m not in sink_active)
 //   - Causal predecessor barrier (settled_seq >= seq - 1) and mutually exclusive terminal outcomes
 class InMemoryLinearizableSink final : public SinkInterface {
@@ -137,10 +184,16 @@ public:
     using InFlightHook = std::function<void(const TaskRecord&, const SinkFenceToken&)>;
 
     InMemoryLinearizableSink() = default;
+    explicit InMemoryLinearizableSink(InMemoryLinearizableSinkConfig config) noexcept
+        : config_(config) {}
     ~InMemoryLinearizableSink() override = default;
 
     InMemoryLinearizableSink(const InMemoryLinearizableSink&) = delete;
     InMemoryLinearizableSink& operator=(const InMemoryLinearizableSink&) = delete;
+
+    [[nodiscard]] const InMemoryLinearizableSinkConfig& config() const noexcept {
+        return config_;
+    }
 
     // Optional hook invoked while a task is registered in sink_active and on its slot,
     // with the internal mutex released, allowing concurrency and in-flight race tests.
@@ -150,8 +203,17 @@ public:
     [[nodiscard]] SinkArbitrationResult begin_execute(const TaskRecord& task,
                                                       const SinkFenceToken& fence,
                                                       UtcMs now_utc_ms);
+    // complete_execute re-checks the registered in-flight entry (slot id/gen, owner,
+    // owner_gen, exact non-zero ticket) against the current bucket fence. If the bucket
+    // was fenced to a higher generation while in flight, it returns StaleGeneration,
+    // releases only this key's in-flight registration and leaves the task Pending.
     [[nodiscard]] SinkArbitrationResult complete_execute(const TaskRecord& task,
                                                          const SinkFenceToken& fence);
+    [[nodiscard]] SinkArbitrationResult complete_execute(const TaskRecord& task,
+                                                         const SinkFenceToken& fence,
+                                                         UtcMs now_utc_ms);
+    // Release a registered in-flight execution without settling it (task stays Pending).
+    [[nodiscard]] Status abort_execute(const TaskRecord& task, const SinkFenceToken& fence);
 
     [[nodiscard]] SinkSlotClaimResult try_claim_slot(SlotId slot_id,
                                                      SlotGen new_slot_gen,
@@ -172,18 +234,35 @@ public:
 
     [[nodiscard]] TerminalOutcome query_outcome(EntityId entity_id, SeqNo seq) const;
     [[nodiscard]] SeqNo query_settled_seq(EntityId entity_id) const;
+    [[nodiscard]] std::optional<OutcomeRecord> query_outcome_record(EntityId entity_id,
+                                                                    SeqNo seq) const;
+    [[nodiscard]] std::vector<SettledOutcomeEntry> settled_outcomes() const;
+    [[nodiscard]] std::size_t active_execution_count() const;
+    // High-water mark of simultaneously registered in-flight executions.
+    [[nodiscard]] std::size_t max_concurrent_active() const;
+    [[nodiscard]] std::size_t settled_outcome_count() const;
+    [[nodiscard]] std::size_t settled_seq_entity_count() const;
 
 private:
-    void rollback_in_flight(const EntitySeqKey& key, SlotId slot_id) noexcept;
+    // Exception rollback: releases key only when slot id and exact non-zero ticket match.
+    void rollback_in_flight(const EntitySeqKey& key, SlotId slot_id, uint64_t ticket) noexcept;
+    // Caller holds mutex_. Releases the in-flight registration of key; clears the slot's
+    // in_flight_task only when the slot still carries the registered permit_slot_gen.
+    void release_active_locked(const EntitySeqKey& key) noexcept;
+    void record_outcome_locked(const EntitySeqKey& key, const OutcomeRecord& rec);
 
+    InMemoryLinearizableSinkConfig config_{};
     mutable std::mutex mutex_{};
     BucketId sink_gc_watermark_{0U};
     std::unordered_map<BucketId, EpochGen> sink_bucket_gen_{};
     std::unordered_map<SlotId, SinkSlotState> slots_{};
-    std::unordered_map<EntitySeqKey, TerminalOutcome, EntitySeqKeyHash> outcomes_{};
-    std::unordered_set<EntitySeqKey, EntitySeqKeyHash> sink_active_{};
-    std::unordered_map<EntitySeqKey, BucketId, EntitySeqKeyHash> active_task_bucket_{};
+    std::unordered_map<EntitySeqKey, OutcomeRecord, EntitySeqKeyHash> outcomes_{};
+    std::deque<EntitySeqKey> outcome_fifo_{};
+    std::unordered_map<EntitySeqKey, ActiveExecutionEntry, EntitySeqKeyHash> sink_active_{};
     std::unordered_map<BucketId, std::size_t> bucket_in_flight_count_{};
+    uint64_t next_ticket_id_{1U};
+    uint64_t next_settle_order_{1U};
+    std::size_t max_concurrent_active_{0U};
     std::unordered_map<EntityId, SeqNo> settled_seq_{};
     InFlightHook in_flight_hook_{};
 };

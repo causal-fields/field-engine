@@ -158,6 +158,8 @@ private:
     std::array<bool, 2U> active_has_records_{false, false};
     std::array<bool, 2U> lane_dirty_error_{false, false};
     std::vector<SegmentDescriptor> sealed_segments_{};
+    std::vector<std::string> pending_recovery_sync_paths_{};
+    bool pending_dir_sync_{false};
     bool has_durable_state_{false};
     bool dir_scanned_{false};
 };

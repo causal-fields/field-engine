@@ -393,7 +393,28 @@ Status SyncCoordinator::bootstrap_initial_cluster(BucketId initial_gc_watermark)
 
 Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnapshot& snapshot,
                                                     StateField& state,
-                                                    PermitField& permits) {
+                                                    PermitField& permits,
+                                                    UtcMs now_utc_ms) {
+    return complete_observer_bootstrap_impl(snapshot, state, permits, nullptr, nullptr,
+                                            now_utc_ms);
+}
+
+Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnapshot& snapshot,
+                                                    StateField& state,
+                                                    PermitField& permits,
+                                                    StorageBackend& storage,
+                                                    const FieldSlab& source_slab,
+                                                    UtcMs now_utc_ms) {
+    return complete_observer_bootstrap_impl(snapshot, state, permits, &storage, &source_slab,
+                                            now_utc_ms);
+}
+
+Status SyncCoordinator::complete_observer_bootstrap_impl(const ObserverBootstrapSnapshot& snapshot,
+                                                         StateField& state,
+                                                         PermitField& permits,
+                                                         StorageBackend* storage,
+                                                         const FieldSlab* source_slab,
+                                                         UtcMs now_utc_ms) {
     if (!is_valid_ballot_node_id(config_.local_node_id)) {
         return Status::Error(StatusCode::InvalidArgument);
     }
@@ -436,6 +457,8 @@ Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnaps
         }
     }
 
+    const BucketId next_gc_wm = std::max(confirmed_gc_watermark_, snapshot.observed_gc_watermark);
+
     // Build bootstrap slab and stage on a StateField copy for atomic failure semantics.
     FieldSlab bootstrap_slab{};
     bootstrap_slab.header.magic = kFieldSlabMagic;
@@ -448,21 +471,35 @@ Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnaps
     bootstrap_slab.records.reserve(
         snapshot.unsettled_tasks.size() + snapshot.unsettled_revokes.size() +
         snapshot.active_coalesce_watermarks.size() + snapshot.active_cursors.size() +
-        snapshot.bucket_leases.size() + (snapshot.known_seq_vector.empty() ? 0U : 1U));
+        snapshot.bucket_leases.size() +
+        (snapshot.known_seq_vector.empty() ? 0U : 1U));
 
     for (const auto& task : snapshot.unsettled_tasks) {
+        if (next_gc_wm > 0ULL && task.due_bucket <= next_gc_wm) {
+            continue;
+        }
         bootstrap_slab.records.emplace_back(task);
     }
     for (const auto& revoke : snapshot.unsettled_revokes) {
+        if (next_gc_wm > 0ULL && revoke.target_due_bucket <= next_gc_wm) {
+            continue;
+        }
         bootstrap_slab.records.emplace_back(revoke);
     }
     for (const auto& wm : snapshot.active_coalesce_watermarks) {
+        if (next_gc_wm > 0ULL && wm.witness_due_bucket <= next_gc_wm) {
+            continue;
+        }
         bootstrap_slab.records.emplace_back(wm);
     }
     for (const auto& cursor : snapshot.active_cursors) {
         bootstrap_slab.records.emplace_back(cursor);
     }
     for (const auto& lease : snapshot.bucket_leases) {
+        if (lease.owner_node_id != kInvalidNodeId &&
+            next_gc_wm > 0ULL && lease.bucket_id <= next_gc_wm) {
+            continue;
+        }
         bootstrap_slab.records.emplace_back(lease);
     }
     if (!snapshot.known_seq_vector.empty()) {
@@ -475,11 +512,121 @@ Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnaps
     }
     bootstrap_slab.header.record_count = static_cast<uint32_t>(bootstrap_slab.records.size());
 
-    const BucketId next_gc_wm = std::max(confirmed_gc_watermark_, snapshot.observed_gc_watermark);
-    StateField staged_state = state;
-    staged_state.enforce_gc_watermark(next_gc_wm);
-    if (const Status st = staged_state.join_slab(bootstrap_slab); !st.ok()) {
+    std::unordered_set<EntityId> pre_existing_entities;
+    for (const auto& c : state.active_cursors()) {
+        pre_existing_entities.insert(c.entity_id);
+    }
+    for (const auto& t : state.unsettled_tasks()) {
+        pre_existing_entities.insert(t.entity_id);
+    }
+    for (const auto& r : state.unsettled_revokes()) {
+        pre_existing_entities.insert(r.entity_id);
+    }
+
+    StateField pre_gc_state = state;
+    if (const Status st = pre_gc_state.join_slab_for_recovery(bootstrap_slab); !st.ok()) {
         return st;
+    }
+    StateField staged_state = pre_gc_state;
+    staged_state.enforce_gc_watermark(next_gc_wm);
+
+    if (next_gc_wm > 0ULL && !pre_existing_entities.empty()) {
+        std::unordered_map<EntityId, SeqNo> settled_by_entity;
+        for (const auto& cur : staged_state.active_cursors()) {
+            auto [it, ins] = settled_by_entity.emplace(cur.entity_id, cur.settled_seq);
+            if (!ins && cur.settled_seq > it->second) {
+                it->second = cur.settled_seq;
+            }
+        }
+
+        std::unordered_map<EntityId, std::unordered_set<SeqNo>> pruned_unsettled_by_entity;
+        auto note_pre_gc_step = [&](EntityId eid, SeqNo seq, BucketId bucket) {
+            if (pre_existing_entities.find(eid) == pre_existing_entities.end()) {
+                return;
+            }
+            const auto sit = settled_by_entity.find(eid);
+            const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
+            if (seq > settled && bucket <= next_gc_wm) {
+                pruned_unsettled_by_entity[eid].insert(seq);
+            }
+        };
+        for (const auto& task : pre_gc_state.unsettled_tasks()) {
+            note_pre_gc_step(task.entity_id, task.seq, task.due_bucket);
+        }
+        for (const auto& revoke : pre_gc_state.unsettled_revokes()) {
+            note_pre_gc_step(revoke.entity_id, revoke.target_seq, revoke.target_due_bucket);
+        }
+
+        for (const auto& [eid, pruned_seqs] : pruned_unsettled_by_entity) {
+            for (const SeqNo pruned_seq : pruned_seqs) {
+                if (staged_state.has_viable_settlement_path(eid, pruned_seq) &&
+                    !pre_gc_state.has_surviving_settlement_winner_above(eid, pruned_seq,
+                                                                        next_gc_wm)) {
+                    return Status::Error(StatusCode::ObserverColdStart);
+                }
+            }
+        }
+
+        struct SurvivingSeqBounds {
+            SeqNo min_seq{std::numeric_limits<SeqNo>::max()};
+            SeqNo max_seq{0ULL};
+        };
+        std::unordered_map<EntityId, SurvivingSeqBounds> surviving_by_entity;
+        std::unordered_set<EntitySeqKey, EntitySeqKeyHash> surviving_viable_steps;
+        auto note_surviving = [&](EntityId eid, SeqNo seq) {
+            if (pre_existing_entities.find(eid) == pre_existing_entities.end()) {
+                return;
+            }
+            const auto sit = settled_by_entity.find(eid);
+            const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
+            if (seq <= settled) {
+                return;
+            }
+            auto& bounds = surviving_by_entity[eid];
+            bounds.min_seq = std::min(bounds.min_seq, seq);
+            bounds.max_seq = std::max(bounds.max_seq, seq);
+            if (staged_state.has_viable_settlement_path(eid, seq)) {
+                surviving_viable_steps.insert(EntitySeqKey{eid, seq});
+            }
+        };
+        for (const auto& task : staged_state.unsettled_tasks()) {
+            note_surviving(task.entity_id, task.seq);
+        }
+        for (const auto& revoke : staged_state.unsettled_revokes()) {
+            note_surviving(revoke.entity_id, revoke.target_seq);
+        }
+
+        for (const auto& [eid, bounds] : surviving_by_entity) {
+            const auto sit = settled_by_entity.find(eid);
+            const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
+            if (bounds.min_seq > settled + 1ULL) {
+                return Status::Error(StatusCode::ObserverColdStart);
+            }
+            if (const auto pit = pruned_unsettled_by_entity.find(eid);
+                pit != pruned_unsettled_by_entity.end()) {
+                for (const SeqNo pruned_seq : pit->second) {
+                    if (pruned_seq < bounds.max_seq &&
+                        surviving_viable_steps.find(EntitySeqKey{eid, pruned_seq}) ==
+                            surviving_viable_steps.end()) {
+                        return Status::Error(StatusCode::ObserverColdStart);
+                    }
+                }
+            }
+        }
+    }
+
+    if (const Status st = staged_state.finish_recovery_replay(now_utc_ms); !st.ok()) {
+        return st;
+    }
+
+    // Persist-before-visible: the verified snapshot is durable before anything becomes live.
+    if (storage != nullptr) {
+        if (const Status st = storage->append_slab(*source_slab); !st.ok()) {
+            return st;
+        }
+        if (const Status st = storage->flush_and_sync(); !st.ok()) {
+            return st;
+        }
     }
 
     // Apply permit flux ledger atomically BEFORE mutating state or SyncCoordinator members.
@@ -550,25 +697,28 @@ Status SyncCoordinator::complete_observer_bootstrap(const ObserverBootstrapSnaps
 Status SyncCoordinator::restore_recovered_state(
     StateField& state,
     BucketId sink_confirmed_gc_watermark,
-    std::span<const EntityCursorRecord> authoritative_cursors) {
+    std::span<const EntityCursorRecord> authoritative_cursors,
+    UtcMs now_utc_ms) {
     return restore_recovered_state_impl(state, nullptr, sink_confirmed_gc_watermark,
-                                        authoritative_cursors);
+                                        authoritative_cursors, now_utc_ms);
 }
 
 Status SyncCoordinator::restore_recovered_state(
     StateField& state,
     const PermitField& permits,
     BucketId sink_confirmed_gc_watermark,
-    std::span<const EntityCursorRecord> authoritative_cursors) {
+    std::span<const EntityCursorRecord> authoritative_cursors,
+    UtcMs now_utc_ms) {
     return restore_recovered_state_impl(state, &permits, sink_confirmed_gc_watermark,
-                                        authoritative_cursors);
+                                        authoritative_cursors, now_utc_ms);
 }
 
 Status SyncCoordinator::restore_recovered_state_impl(
     StateField& state,
     const PermitField* permits,
     BucketId sink_confirmed_gc_watermark,
-    std::span<const EntityCursorRecord> authoritative_cursors) {
+    std::span<const EntityCursorRecord> authoritative_cursors,
+    UtcMs now_utc_ms) {
     if (!is_valid_ballot_node_id(config_.local_node_id)) {
         return Status::Error(StatusCode::InvalidArgument);
     }
@@ -624,10 +774,17 @@ Status SyncCoordinator::restore_recovered_state_impl(
 
     const BucketId next_gc_wm = std::max(confirmed_gc_watermark_, sink_confirmed_gc_watermark);
     if (next_gc_wm > 0ULL) {
-        // Verify causal predecessor continuity before GC pruning can discard records <= next_gc_wm.
+        // Preserve the pre-GC recovered state to verify that pruning buckets <= next_gc_wm
+        // cannot destroy the true settlement winner (or permanent revoke) of any surviving step
+        // and falsely expose a dominated loser in a higher bucket.
+        const StateField pre_gc_state = staged_state;
+        // Apply GC pruning to the staged copy so settlement viability reflects the exact
+        // post-pruning state (bucket > next_gc_wm + retained cursors and watermarks).
         // Never fabricate settled_seq from bucket watermarks: if pruning would leave any surviving
-        // task/revoke (> next_gc_wm) missing a lower unsettled predecessor, require Observer bootstrap
-        // or authoritative cursor sync.
+        // unsettled step un-settleable or missing a lower viable unsettled predecessor, require
+        // Observer bootstrap or authoritative cursor sync.
+        staged_state.enforce_gc_watermark(next_gc_wm);
+
         std::unordered_map<EntityId, SeqNo> settled_by_entity;
         settled_by_entity.reserve(active_cursors.size());
         for (const auto& cursor : active_cursors) {
@@ -642,15 +799,21 @@ Status SyncCoordinator::restore_recovered_state_impl(
             SeqNo max_seq{0ULL};
         };
         std::unordered_map<EntityId, SurvivingSeqBounds> surviving_by_entity;
+        std::unordered_set<EntitySeqKey, EntitySeqKeyHash> surviving_viable_steps;
         std::unordered_map<EntityId, std::vector<SeqNo>> pruned_unsettled_by_entity;
 
-        auto inspect_record = [&](EntityId eid, SeqNo seq, BucketId bucket) {
+        auto inspect_record = [&](EntityId eid, SeqNo seq, BucketId bucket) -> bool {
             const auto sit = settled_by_entity.find(eid);
             const SeqNo settled = (sit == settled_by_entity.end()) ? 0ULL : sit->second;
             if (seq <= settled) {
-                return;
+                return true;
             }
             if (bucket > next_gc_wm) {
+                if (!pre_gc_state.has_surviving_settlement_winner_above(eid, seq, next_gc_wm) ||
+                    !staged_state.has_viable_settlement_path(eid, seq)) {
+                    return false;
+                }
+                surviving_viable_steps.insert(EntitySeqKey{eid, seq});
                 auto& bounds = surviving_by_entity[eid];
                 if (seq < bounds.min_seq) {
                     bounds.min_seq = seq;
@@ -661,13 +824,18 @@ Status SyncCoordinator::restore_recovered_state_impl(
             } else {
                 pruned_unsettled_by_entity[eid].push_back(seq);
             }
+            return true;
         };
 
         for (const auto& task : unsettled_tasks) {
-            inspect_record(task.entity_id, task.seq, task.due_bucket);
+            if (!inspect_record(task.entity_id, task.seq, task.due_bucket)) {
+                return Status::Error(StatusCode::ObserverColdStart);
+            }
         }
         for (const auto& revoke : unsettled_revokes) {
-            inspect_record(revoke.entity_id, revoke.target_seq, revoke.target_due_bucket);
+            if (!inspect_record(revoke.entity_id, revoke.target_seq, revoke.target_due_bucket)) {
+                return Status::Error(StatusCode::ObserverColdStart);
+            }
         }
 
         for (const auto& [eid, bounds] : surviving_by_entity) {
@@ -679,14 +847,18 @@ Status SyncCoordinator::restore_recovered_state_impl(
             if (const auto pit = pruned_unsettled_by_entity.find(eid);
                 pit != pruned_unsettled_by_entity.end()) {
                 for (SeqNo pruned_seq : pit->second) {
-                    if (pruned_seq < bounds.max_seq) {
+                    if (pruned_seq < bounds.max_seq &&
+                        surviving_viable_steps.find(EntitySeqKey{eid, pruned_seq}) ==
+                            surviving_viable_steps.end()) {
                         return Status::Error(StatusCode::ObserverColdStart);
                     }
                 }
             }
         }
+    }
 
-        staged_state.enforce_gc_watermark(next_gc_wm);
+    if (const Status st = staged_state.finish_recovery_replay(now_utc_ms); !st.ok()) {
+        return st;
     }
 
     state = std::move(staged_state);
@@ -870,7 +1042,15 @@ Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_durable_outbo
         return {{}, sync_st};
     }
 
-    const uint16_t frag_count = static_cast<uint16_t>(frag_count_sz);
+    return {frame_encoded_slab(encoded, static_cast<uint16_t>(frag_count_sz), kind),
+            Status::Ok()};
+}
+
+std::vector<std::vector<uint8_t>> SyncCoordinator::frame_encoded_slab(
+    const std::vector<uint8_t>& encoded,
+    uint16_t frag_count,
+    UdpMessageKind kind) {
+    const std::size_t max_chunk = config_.max_udp_payload_bytes;
     const uint64_t slab_id = next_slab_id_++;
     std::vector<std::vector<uint8_t>> datagrams;
     datagrams.reserve(frag_count);
@@ -904,7 +1084,7 @@ Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_durable_outbo
         datagrams.push_back(std::move(frame));
     }
 
-    return {std::move(datagrams), Status::Ok()};
+    return datagrams;
 }
 
 Result<DecodedUdpFrame> SyncCoordinator::verify_and_decode_inbound(
@@ -1111,6 +1291,30 @@ void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
     if (peer.health == PeerHealthState::Suspect || peer.health == PeerHealthState::TakingOver) {
         peer.health = PeerHealthState::Alive;
     }
+}
+
+Result<PeerUnsettledBoundReport> SyncCoordinator::build_local_unsettled_bound_report(
+    StateField& local_state,
+    UtcMs now_utc_ms,
+    uint64_t report_seq) const noexcept {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || config_.local_boot_id == 0ULL ||
+        report_seq == 0ULL) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    if (!can_participate_in_writes()) {
+        return {{}, Status::Error(StatusCode::ObserverColdStart)};
+    }
+    local_state.advance_local_write_seal_bucket(local_state.sealed_bucket_for_utc_ms(now_utc_ms));
+    return {
+        PeerUnsettledBoundReport{
+            config_.local_boot_id,
+            report_seq,
+            local_state.local_write_seal_bucket(),
+            local_state.min_unsettled_bucket(),
+            now_utc_ms,
+        },
+        Status::Ok(),
+    };
 }
 
 void SyncCoordinator::record_peer_unsettled_bound(NodeId peer_id,
