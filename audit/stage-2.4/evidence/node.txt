@@ -1,0 +1,101 @@
+--- unit ---
+[PASS] Group 1a: crypto_crc (CRC32C, SHA-256, HMAC-SHA256, constant_time_equal)
+[PASS] Group 1b: field_slab encode/decode round-trip & dual CRC32C corruption
+[PASS] Group 1c: join_slabs semilattice laws, P0-A counterexample & randomized properties
+[PASS] Group 2a: InMemoryBackend rotation, recovery, reabsorb & non-bypassable guard
+[PASS] Group 2b: SlabFileBackend durability, torn-tail truncation, corruption & reabsorb
+[PASS] Group 3: StateField channels, barriers, associative coalescing & GC retirement
+[PASS] Group 4: PermitField conservation, handoff, demand turns & single-slot failover
+[PASS] Group 5: InMemoryLinearizableSink fencing, in-flight isolation & concurrency race
+[PASS] Group 6: SyncCoordinator auth, replay, fragmentation, fsync-before-send & observer
+[PASS] Group 7: End-to-End 3-node replication, failover, GC & cold-restart recovery
+[PASS] Group 8: Stage 3 Round 2 hard-fix regressions (boot_id, FSEL, atomicity, RAII, v2)
+[PASS] Group 9: Stage 3 final surgical regressions (P0 bound replay, seal rollback, P_W, continuity)
+[PASS] Group 10: Stage 2.1 algebraic & seal foundations (N1, T2/B5, T3/N3, A6 + negative controls)
+[PASS] Group 11: Stage 2.2 persist-before-visible, single-bucket fencing & A1 verifier
+[PASS] Group 12: Stage 2.3 Pure Field-Theory Convergence (33rd-task, O(1) sink, lazy coalesce, leaderless takeover)
+[PASS] Group 13: Stage 2.4 Hysteresis, Multi-Slot Dispersion & Lightweight Frontier Sync
+[PASS] Group 14: Stage 2.4 Seal-Audit Regressions (P0-1 + P1-1..P1-8)
+[PASS] Group 15: Stage 2.4 Round 2 Final Regressions (P0-1 + P1-1..P1-11)
+[PASS] Group 16: Stage 2.4 Round 3 Seal-Audit Regressions (8 Blockers: P0-1..2 + P1-1..6)
+[PASS] Group 17: Stage 2.4 Seal-Audit Regressions (17.1-17.7: WAL fail-stop, P1-2 local prune, direct/relayed boot)
+
+Summary: 20 passed, 0 failed.
+--- bench ---
+=== Bench 1: Unified FieldSlab Storage & Coalescing Throughput ===
+  encode_crc32c_rec_per_sec=2338037.7 decode_crc32c_rec_per_sec=2641650.2 bytes_per_record=122.6
+  state_join_rec_per_sec=999476.6
+  in_memory_rec_per_sec=1836109.6 slab_p50_us=39.2 slab_p99_us=127.6
+  slab_file_rec_per_sec=1334158.7 append_p50_us=37.3 append_p99_us=127.5 fsync_p50_us=0.1 fsync_p99_us=0.2
+  coalescing_submissions=5000 superseded_settled=4950 winners_executed=50 submit_rec_per_sec=698446.4
+BENCH_1_RESULT=PASS
+
+=== Bench 2: Near/Far Lane Isolation, Residue Re-absorption & GC Gate ===
+  unlinked_near_segments=11 far_segments_untouched=1 disk_before_bytes=119440 disk_after_bytes=23704 reclaimed_bytes=95736 recovered_live_tasks=40 resurrected_pruned=0
+BENCH_2_RESULT=PASS
+
+=== Bench 3: Concurrent Execute-vs-Revoke Race & Fence Handoff ===
+  total_tasks=2000 executed=1844 revoked=156 ops_per_sec=442895.9 entities_verified=100
+  dual_outcome_violations=0 duplicate_executions=0 stale_gen_attempts=200 stale_gen_accepted=0 causal_order_violations=0 permits_conserved=16/16
+BENCH_3_RESULT=PASS
+
+=== Bench 4: Local Multi-Process Real POSIX UDP 3-Node Fault Cluster ===
+  4a_steady_state: unique_settled=180/180 unique_executed=142 unique_revoked=38 dup_exec=0 dup_rev=0 keys_exact=1 converge_ms=1520 frag_tx_slabs=15 frag_rx_frames=60 dual_violations=0 auth_fail=0 a1_keys=180/180 outcome_mismatches=0 max_concurrent_active=1 -> PASS
+  4b_sigkill_disk_recovery: unique_settled=144/144 dup_exec=0 dup_rev=0 keys_exact=1 recovered_slabs=9 recovery_converge_ms=1773 dual_violations=0 a1_keys=144/144 outcome_mismatches=0 max_concurrent_active=1 -> PASS
+  4c_sigkill_observer_drop15: unique_settled=120/120 dup_exec=0 dup_rev=0 keys_exact=1 observer_writes_blocked=2 full_snap_verified=1 rec_req=1 rec_snap=1 observer_bootstrap_ms=8 udp_dropped_sim=42 converge_ms=1666 dual_violations=0 a1_keys=120/120 outcome_mismatches=0 max_concurrent_active=1 -> PASS
+  4d_hysteresis_compact_sync_c1: unique_settled=108/108 local_exec=[33,30,27] hb_tx=39 flux_tx=4 pull_tx=22 pull_resp=30 gc_wm=7194164180 gc_adv=14 max_active=1/1 converge_ms=1566 -> PASS
+  4d_hysteresis_compact_sync_c2: unique_settled=108/108 local_exec=[33,30,27] hb_tx=41 flux_tx=5 pull_tx=15 pull_resp=25 gc_wm=7194164189 gc_adv=15 max_active=1/2 converge_ms=1768 -> PASS
+BENCH_4_RESULT=PASS
+
+OVERALL_BENCH_STATUS=PASS
+--- mesh_queue ---
+snapshot_frames=5841 pending=1
+frames=5841 heartbeat=0 initial_delta=0 rejected=0 pending=0
+frames=5843 heartbeat=1 initial_delta=1 rejected=0 pending=0
+--- mesh ---
+(('restart', 'tcp', 1200, 28), 56, {'executed': 68, 'revoked': 0, 'unique_executed': 68, 'unique_revoked': 0, 'unique_settled': 68, 'dup_rejected': 0, 'stale_gen_rejected': 0, 'conflict_revoked': 0, 'conflict_executed': 0, 'duplicate_execution_successes': 0, 'duplicate_revoke_successes': 0, 'dual_outcome_violations': 0, 'gc_watermark': 7194164570}, True, {'tasks_injected': 12, 'local_executed': 6, 'unsettled_tasks': 0, 'active_cursors': 68, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 354, 'recovery_sync_req_tx': 3, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 24, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 28, 'local_executed': 62, 'unsettled_tasks': 0, 'active_cursors': 68, 'peers_fenced': 1, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 35, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('restart', 'udp', 1200, 28), 56, {'executed': 68, 'revoked': 0, 'unique_executed': 68, 'unique_revoked': 0, 'unique_settled': 68, 'dup_rejected': 0, 'stale_gen_rejected': 0, 'conflict_revoked': 0, 'conflict_executed': 0, 'duplicate_execution_successes': 0, 'duplicate_revoke_successes': 0, 'dual_outcome_violations': 0, 'gc_watermark': 7194164568}, True, {'tasks_injected': 12, 'local_executed': 4, 'unsettled_tasks': 0, 'active_cursors': 68, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 25, 'recovery_sync_req_tx': 1, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 22, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 28, 'local_executed': 64, 'unsettled_tasks': 0, 'active_cursors': 68, 'peers_fenced': 1, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 30, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'tcp', 216, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 290, 'recovery_sync_req_tx': 2, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 1449, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 216, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 42, 'recovery_sync_req_tx': 1, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 1450, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'tcp', 1200, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 298, 'recovery_sync_req_tx': 2, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 180, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 1200, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 33, 'recovery_sync_req_tx': 1, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 181, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 18, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'tcp', 65536, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 287, 'recovery_sync_req_tx': 2, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 18, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 65536, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 0, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 22, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 38, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 22, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'tcp', 60000, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 289, 'recovery_sync_req_tx': 2, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 19, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 60000, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 36, 'recovery_sync_req_tx': 1, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 20, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 18, 'udp_replays': 0, 'udp_auth_failures': 0})
+--- volume ---
+(('cold', 'tcp', 1200, 32000), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 32000, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 791, 'recovery_sync_req_tx': 3, 'recovery_sync_snap_rx': 3, 'udp_rx_frames': 10543, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 32000, 'local_executed': 0, 'unsettled_tasks': 32000, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 15, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'tcp', 216, 32000), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 32000, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 1019, 'recovery_sync_req_tx': 5, 'recovery_sync_snap_rx': 3, 'udp_rx_frames': 91629, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 32000, 'local_executed': 0, 'unsettled_tasks': 32000, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 65507, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 1, 'observer_bootstrap_ms': 48, 'recovery_sync_req_tx': 1, 'recovery_sync_snap_rx': 1, 'udp_rx_frames': 19, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 17, 'udp_replays': 0, 'udp_auth_failures': 0})
+(('cold', 'udp', 65508, 1500), {'tasks_injected': 0, 'local_executed': 0, 'unsettled_tasks': 0, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 22, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 38, 'udp_replays': 0, 'udp_auth_failures': 0}, {'tasks_injected': 1500, 'local_executed': 0, 'unsettled_tasks': 1500, 'active_cursors': 0, 'peers_fenced': 0, 'observer_bootstrap_completed': 0, 'observer_bootstrap_ms': -1, 'recovery_sync_req_tx': 0, 'recovery_sync_snap_rx': 0, 'udp_rx_frames': 22, 'udp_replays': 0, 'udp_auth_failures': 0})
+--- reconnect ---
+cycle 1 survivor [fd,rss_KiB] [7, 4688] peer [7, 7192]
+cycle 2 survivor [fd,rss_KiB] [7, 4756] peer [7, 7252]
+cycle 3 survivor [fd,rss_KiB] [7, 4700] peer [7, 7420]
+cycle 4 survivor [fd,rss_KiB] [7, 4756] peer [7, 7204]
+cycle 5 survivor [fd,rss_KiB] [7, 4700] peer [7, 7252]
+cycle 6 survivor [fd,rss_KiB] [7, 4756] peer [7, 7348]
+cycle 7 survivor [fd,rss_KiB] [7, 4700] peer [7, 7268]
+cycle 8 survivor [fd,rss_KiB] [7, 4756] peer [7, 7388]
+cycle 9 survivor [fd,rss_KiB] [7, 4700] peer [7, 7208]
+cycle 10 survivor [fd,rss_KiB] [7, 4756] peer [7, 7392]
+peer exit 0 observer_bootstrap_completed=1 unsettled_tasks=1500 udp_auth_failures=0 udp_replays=0
+node exit 0 udp_auth_failures=0 udp_replays=0 peers_fenced=0
+--- wal_limit ---
+file_limit= normal exit= 0 unique= 1 err=
+file_limit= 0 exit= 2 unique= 0 err= ERROR: local WAL durability failure during initial_submission (code=18), fail-stopping
+--- sink_memory ---
+late_first=0 step=0 live_allocator_bytes=75184
+late_first=0 step=50000 live_allocator_bytes=80656
+late_first=0 step=100000 live_allocator_bytes=80656
+late_first=0 step=150000 live_allocator_bytes=80656
+late_first=0 step=200000 live_allocator_bytes=80656
+late_first=0 step=250000 live_allocator_bytes=80656
+late_first=0 step=250001 live_allocator_bytes=80656
+late_first=1 step=0 live_allocator_bytes=80656
+late_first=1 step=50000 live_allocator_bytes=926608
+late_first=1 step=100000 live_allocator_bytes=1772352
+late_first=1 step=150000 live_allocator_bytes=2638048
+late_first=1 step=200000 live_allocator_bytes=3463312
+late_first=1 step=250000 live_allocator_bytes=4374064
+late_first=1 step=250001 live_allocator_bytes=253024

@@ -128,3 +128,5 @@ See [results/benchmarks.md](results/benchmarks.md) for full raw metrics, command
 - Claims no machine-checked refinement proof from the TLA+ formal specifications; statistics parity is not state-graph isomorphism.
 - MVP v0.1 does not include a Web UI, multi-protocol proxy layer, local-timezone/DST cron parser, or dynamic scripting runtime.
 - Makes no safety guarantee without a linearizable downstream sink or outside the bounded clock-skew assumption; no cross-replica write quorum masks local crash loss.
+
+> The [Stage 2.4 audit](audit/stage-2.4/README.md) records order-sensitive hot-key decisions, unequal-demand starvation, late state after retirement, diagnostic storage growth and transport limits. The state bounds require separate accounting for live witness coordinates, retained carriers and sink state. Rotation resolves equal demand only.
