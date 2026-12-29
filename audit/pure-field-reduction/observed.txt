@@ -1,0 +1,117 @@
+--- decision ---
+W=0 first=9 bundle=0 third_key=0 executed=5 revoked=3 pending=0 ABCX=R ACBX=R BACX=R BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=0 first=9 bundle=1 third_key=0 executed=0 revoked=8 pending=0 ABCX=R ACBX=R BACX=R BCAX=R BCXA=R CABX=R CBAX=R CBXA=R
+W=9 first=9 bundle=0 third_key=0 executed=5 revoked=3 pending=0 ABCX=R ACBX=R BACX=R BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=9 first=9 bundle=1 third_key=0 executed=0 revoked=8 pending=0 ABCX=R ACBX=R BACX=R BCAX=R BCXA=R CABX=R CBAX=R CBXA=R
+W=10 first=9 bundle=0 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=10 first=9 bundle=1 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=0 first=1 bundle=0 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=0 first=1 bundle=1 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=9 first=1 bundle=0 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=9 first=1 bundle=1 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=10 first=1 bundle=0 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=10 first=1 bundle=1 third_key=0 executed=8 revoked=0 pending=0 ABCX=E ACBX=E BACX=E BCAX=E BCXA=E CABX=E CBAX=E CBXA=E
+W=0 first=1 bundle=1 third_key=5 executed=2 revoked=6 pending=0 BCDX=R BCXD=E BDCX=R CBDX=R CBXD=E CDBX=R DBCX=R DCBX=R
+W=0 first=1 bundle=1 third_key=6 executed=8 revoked=0 pending=0 BCDX=E BCXD=E BDCX=E CBDX=E CBXD=E CDBX=E DBCX=E DCBX=E
+--- default_fair ---
+CMax=4 nodes=4 ready(last)=1 advertise=after-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1
+  tick 2 1->3 2->3
+  tick 3 1->2 3->2
+  tick 4 1->3 2->1 3->1
+  tick 5 1->2 2->3 3->2
+  id=1 executed=8000 received=1001
+  id=2 executed=7992 received=999
+  id=3 executed=7992 received=999
+  id=4 executed=0 received=0
+CMax=4 nodes=4 ready(last)=64 advertise=after-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1
+  tick 2 1->3 2->3
+  tick 3 1->4 3->2
+  tick 4 1->2 2->4 3->4 4->2
+  tick 5 2->1 4->3
+  id=1 executed=6008 received=750
+  id=2 executed=6000 received=751
+  id=3 executed=6000 received=749
+  id=4 executed=5984 received=750
+CMax=16 nodes=4 ready(last)=1 advertise=after-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1 4->2 4->3 4->1
+  tick 2 1->3 2->3 3->2
+  tick 3 1->2 2->3 3->2
+  tick 4 1->3 2->1 3->1
+  tick 5 1->2 2->3 3->2
+  id=1 executed=32000 received=1002
+  id=2 executed=32000 received=1001
+  id=3 executed=32000 received=1001
+  id=4 executed=0 received=0
+CMax=16 nodes=4 ready(last)=64 advertise=after-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1 4->2 4->3 4->1
+  tick 2 1->4 2->4 3->4
+  tick 3 1->3 2->3 3->4 4->3
+  tick 4 1->4 2->4 3->2 4->2
+  tick 5 1->2 2->1 3->4 4->3
+  id=1 executed=32000 received=1000
+  id=2 executed=32000 received=1000
+  id=3 executed=32000 received=1000
+  id=4 executed=31936 received=1002
+CMax=4 nodes=4 ready(last)=1 advertise=before-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1
+  tick 2 1->3 2->3
+  tick 3 1->2 3->2
+  tick 4 1->3 2->1 3->1
+  tick 5 1->3 2->3 3->1
+  id=1 executed=8000 received=1001
+  id=2 executed=5336 received=667
+  id=3 executed=7992 received=999
+  id=4 executed=0 received=0
+CMax=4 nodes=4 ready(last)=64 advertise=before-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1
+  tick 2 1->3 2->3
+  tick 3 1->4 3->2
+  tick 4 1->3 2->1 3->1 4->3
+  tick 5 1->4 3->2
+  id=1 executed=8000 received=1001
+  id=2 executed=4008 received=500
+  id=3 executed=7992 received=1000
+  id=4 executed=3992 received=499
+CMax=16 nodes=4 ready(last)=1 advertise=before-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1 4->2 4->3 4->1
+  tick 2 1->3 2->3 3->2
+  tick 3 1->3 2->3 3->2
+  tick 4 1->2 2->3 3->2
+  tick 5 1->2 2->1 3->1
+  id=1 executed=32000 received=1002
+  id=2 executed=32000 received=1002
+  id=3 executed=32000 received=1000
+  id=4 executed=0 received=0
+CMax=16 nodes=4 ready(last)=64 advertise=before-receive ticks=1000
+  tick 1 1->2 2->1 3->1 4->1 4->2 4->3 4->1
+  tick 2 1->4 2->4 3->4
+  tick 3 1->3 2->3 3->2 4->3
+  tick 4 1->4 2->4 3->4 4->3
+  tick 5 1->4 2->4 3->4 4->2
+  id=1 executed=32000 received=1001
+  id=2 executed=32000 received=1000
+  id=3 executed=32000 received=1000
+  id=4 executed=31936 received=1001
+--- retire ---
+n=1 mode=none leases=0 active=0 known=0 bytes=64
+n=1 mode=early-carrier leases=0 active=0 known=0 bytes=64
+n=1 mode=late-carrier leases=0 active=0 known=1 bytes=109
+n=1 mode=late-open-cursors leases=0 active=1 known=1 bytes=102
+n=1000 mode=none leases=0 active=0 known=0 bytes=64
+n=1000 mode=early-carrier leases=0 active=0 known=0 bytes=64
+n=1000 mode=late-carrier leases=0 active=0 known=1000 bytes=16093
+n=1000 mode=late-open-cursors leases=0 active=1000 known=1000 bytes=38064
+--- prefix_check ---
+length=1 matched=4
+length=2 matched=16
+length=3 matched=64
+length=4 matched=256
+length=5 matched=1024
+length=6 matched=4096
+length=7 matched=16384
+ordered_plans=21844 mismatches=0
+skip_failure=('RA', 'A') negative_control=detected
+sets   rounds=[((0, 'R'), (1, 'A')), ((0, 'A'),)] confirmed=(0, 1)
+prefix rounds=[((0, 'R'), (1, 'A'))] confirmed=(1,)
