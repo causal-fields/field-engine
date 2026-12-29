@@ -53,10 +53,10 @@
 后续实现与重构必须完整保留以下原生场语义，不得为局部便利静默阉割：
 
 - **节点互斥严格全序选票**：`EpochGen` 与 `SlotGen` 统一编码为 `(round << 16) | owner_node_id`，彻底消除同代平局；
-- **结合律活跃窗口热键合并**：以 `(EntityId, SeqNo)` 为主索引，按 `(entity_id, coalescing_key)` 单调水位确定性将被覆盖旧序号转为 `RevokeTombstone(SupersededByCoalesce)` 经汇点按序撤销结算，严禁直接删旧记录导致因果死锁；
+- **结合律活跃窗口热键合并**：以 `(EntityId, SeqNo)` 为主索引，按 `(entity_id, coalescing_key)` 单调水位在读取/投影期推导被覆盖旧序号并经汇点按序以 `SupersededByCoalesce` 撤销结算，严禁在 `join` 期间破坏性改写或直接删除旧任务记录导致顺序分歧或因果死锁；
 - **单调撤销与在途保护**：`RevokeTombstone` 携带 `target_due_bucket` 随 `FieldSlab` 传播，汇点 `try_revoke` 必须原子校验前驱已结算、目标不在途执行（$`m \notin \text{sink\_active}`$）、目标仍未决与按桶围栏；
 - **双路径因果前驱屏障与游标导出**：执行路径与撤销结算路径均须校验 `seq - 1` 已结算后方可推进实体游标，且游标推进与关闭均返回 `EntityCursorRecord` 持久化复制；
-- **跨通道守恒并发配额**：`initial_member_nodes` 确定性划分 `[0, CMax)`，通过 `(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn` 与存活环确定性单接管方保证守恒与防活锁；
+- **跨通道守恒并发配额**：`initial_member_nodes` 确定性划分 `[0, CMax)`，通过 `(slot_gen, slot_handoff_seq)` 全序通量、`LocalPermitTurn` 与无主对称接管加下游按槽原子认领保证守恒与防活锁；
 - **不可绕过的 `fsync`-before-send 持久化顺序**：所有权移交、配额转出或围栏接管状态对外发包前，必须无条件经由 `StorageBackend::flush_and_sync()` 完成落盘同步，且段回收严格执行“写新段 -> 段 `fsync` -> 目录 `fsync` -> `unlink` 旧段 -> 目录 `fsync`”；
 - **跨代无条件 `known_seq` 合并、连续全局 GC 与安全恢复剪枝**：`OwnershipLeaseRecord` 合并必须跨全部代际对 `known_seq` 无条件取 $\max$；全局 GC 水位仅跨全部未围栏对端连续推进；恢复剪枝严禁使用无关对端本地水位裁剪本地未结算记录；
 - **不可绕过的冷启动观察者保护**：无本地持久态节点冷重启时，必须先以观察者模式吸收经校验的 `known_seq`、活跃游标、桶租约与配额通量账本后方可参与写入；全新空集群启动须通过显式 `bootstrap_initial_cluster()` 路径。
@@ -80,6 +80,16 @@
 
 - MVP v0.1 严格限定于 **4 个核心子系统**（`field_slab` + `storage_backend`、`state_field`、`sync_protocol`、`permit_field` + `sink_interface`）与 **4 项多进程故障验证基准**。
 - 严禁在 v0.1 中擅自扩张范围引入 Web UI、外部协议兼容代理层、通用 SQL/时序查询引擎或动态脚本插件运行时。
+
+### 4.8 纯场论防退化红线（Pure Field-Theory Anti-Degeneration Redlines）
+
+严禁在修复、重构或扩展中通过变相协调层掩盖边界或破坏纯场论代数不变量，以下五类设计一律禁止：
+
+1. **禁止选主与确定性单接管方选举**：恢复与故障接管必须保持无主、对称，完全由单调递增的汇点按桶围栏（`sink_bucket_gen[bucket_id]`）、按槽原子认领与单终态幂等仲裁决定胜负，严禁引入 Leader 选举、存活环唯一接管者选择或隐式主控协调节点。
+2. **禁止存储层跨副本写/持久化法定人数门禁**：严禁在本地落盘或发布路径引入跨副本写入 Quorum 阻塞门禁；尚未经 Gossip 扩散前发生单节点崩溃导致的数据丢失属于明确披露的物理边界，不得通过变相共识/法定人数协调加以掩盖。
+3. **禁止未接入主运行路径或仅单测可见的协议机制**：严禁保留死代码式的写令牌租约（write-token lease）、写代际围栏（write-generation fence）或未在真实通信中演练的线协议版本；任何有界内存或生命周期声明都必须在多进程运行时测试中实际触发与验证。
+4. **禁止将实体级单调状态混入桶级地平线投影（`pi_W`）及破坏性合并**：严禁通过常驻例外表或 Pareto 天际线把实体级游标状态硬塞进桶级 GC 地平线投影 `pi_W`；严禁在 `join` 合并期间破坏性地将任务记录直接改写为撤销墓碑；严禁维护 $O(N^2)$ 派生侧表来补救状态不一致。
+5. **禁止用无界终态历史作为核心安全仲裁依据**：核心因果安全与单终态仲裁必须仅依赖每个未关闭实体 `O(1)` 的顺序 `settled_seq` 与单调桶围栏；终态历史记录仅可作为有界诊断数据，不得演变为无界增长的强依赖状态表。
 
 ## 5. 隐私与发布安全红线
 
