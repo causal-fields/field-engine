@@ -1,0 +1,73 @@
+Building main a04a92afccbc8db0a8bb272d0ff53bcc5d735c6f
+Building fix 225301b711787d81f80f21261830c5f46acb423b
+--- snapshots main
+actual snapshots oldver=9 key2=7 CTW=R1 CWT=R1 TCW=R1 TWC=R1 WCT=R1 WTC=R1 exchange -> R1/R1
+actual snapshots oldver=1 key2=7 CTW=E1 CWT=E1 TCW=E1 TWC=E1 WCT=E1 WTC=E1 exchange -> E1/E1
+actual snapshots oldver=1 key2=8 CTW=E2 CWT=E2 TCW=E2 TWC=E2 WCT=E2 WTC=E2 exchange -> E2/E2
+--- snapshots fix
+actual snapshots oldver=9 key2=7 CTW=E1 CWT=E1 TCW=E1 TWC=R1 WCT=E1 WTC=R1 exchange -> R1/R1
+actual snapshots oldver=1 key2=7 CTW=E1 CWT=E1 TCW=E1 TWC=E1 WCT=E1 WTC=E1 exchange -> E1/E1
+actual snapshots oldver=1 key2=8 CTW=E1 CWT=E1 TCW=E1 TWC=E2 WCT=E1 WTC=E2 exchange -> E1/E2
+--- order main
+v1=9 key2=7 (2 slabs) [WT,C]=R1 [C,WT]=R1 joined=R1
+v1=9 key2=7 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=closed-no-floor CTW=R1 CWT=R1 TCW=R1 TWC=R1 WCT=R1 WTC=R1 prejoined=R1
+v1=1 key2=7 (2 slabs) [WT,C]=E1 [C,WT]=E1 joined=E1
+v1=1 key2=7 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=closed-no-floor CTW=E1 CWT=E1 TCW=E1 TWC=E1 WCT=E1 WTC=E1 prejoined=E1
+v1=1 key2=8 (2 slabs) [WT,C]=E2 [C,WT]=E2 joined=E2
+v1=1 key2=8 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=closed-no-floor CTW=E2 CWT=E2 TCW=E2 TWC=E2 WCT=E2 WTC=E2 prejoined=E2
+before deadline: B.active=1 after old snapshot at 6200: B.active=1 deadline=11000 B accepts other entity=0
+peer join with one retired slot: A.ok=1 B.ok=1 B.cap_error=0 B.sees3=1
+--- order fix
+v1=9 key2=7 (2 slabs) [WT,C]=R1 [C,WT]=E1 joined=R0
+v1=9 key2=7 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=actual-retired CTW=E1 CWT=E1 TCW=E1 TWC=R1 WCT=E1 WTC=R1 prejoined=R0
+v1=1 key2=7 (2 slabs) [WT,C]=E1 [C,WT]=E1 joined=E1
+v1=1 key2=7 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=actual-retired CTW=E1 CWT=E1 TCW=E1 TWC=E1 WCT=E1 WTC=E1 prejoined=E1
+v1=1 key2=8 (2 slabs) [WT,C]=E2 [C,WT]=E1 joined=E1
+v1=1 key2=8 (E=eligible-execute,R=eligible-revoke,n=active WM count), C=actual-retired CTW=E1 CWT=E1 TCW=E1 TWC=E2 WCT=E1 WTC=E2 prejoined=E1
+before deadline: B.active=1 after old snapshot at 6200: B.active=0 deadline=11000 B accepts other entity=1
+peer join with one retired slot: A.ok=0 B.ok=0 B.cap_error=1 B.sees3=0
+--- grant main
+turn=7 wanted=1 original_grant_slot=0 live_duplicate_accepted=0 post_restore_duplicate_accepted=1 next_grant_slot=2 total=3
+--- grant fix
+turn=7 wanted=1 original_grant_slot=0 live_duplicate_accepted=0 post_restore_duplicate_accepted=1 next_grant_slot=2 total=3
+--- scale main
+max_bytes=1138688
+closed=0 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=1 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=1000 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=10000 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=29946 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=29947 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=30000 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+--- scale fix
+max_bytes=1138688
+closed=0 active=0 records=16 bytes=720 required=1 frames=1 ok=1 InvalidArgument=0
+closed=1 active=0 records=17 bytes=758 required=1 frames=1 ok=1 InvalidArgument=0
+closed=1000 active=0 records=1016 bytes=38720 required=35 frames=35 ok=1 InvalidArgument=0
+closed=10000 active=0 records=10016 bytes=380720 required=343 frames=343 ok=1 InvalidArgument=0
+closed=29946 active=0 records=29962 bytes=1138668 required=1024 frames=1024 ok=1 InvalidArgument=0
+closed=29947 active=0 records=29963 bytes=1138706 required=1025 frames=0 ok=0 InvalidArgument=1
+closed=30000 active=0 records=30016 bytes=1140720 required=1026 frames=0 ok=0 InvalidArgument=1
+--- overlap main
+flipped=0 accepted=1 active=1 before_repeat=(T1 R0) after_repeat=(T1 R0)
+flipped=1 accepted=1 active=1 before_repeat=(T1 R0) after_repeat=(T1 R0)
+--- overlap fix
+flipped=0 accepted=1 active=1 before_repeat=(T0 R0) after_repeat=(T1 R0)
+flipped=1 accepted=1 active=1 before_repeat=(T1 R0) after_repeat=(T1 R0)
+--- timing main
+delay now_ms=2000 seal_ms=10250 revoked=1 successor_ready=1
+--- timing fix
+delay now_ms=2000 seal_ms=10250 revoked=1 successor_ready=1
+--- observer recovery
+main crash_recovery_return= 0 peer_return= 0 stderr= b'' settled= OK 3 7:1 7:2 8:1
+['started_as_cold_observer=1', 'observer_bootstrap_completed=1', 'observer_full_snapshot_verified=1', 'observer_writes_blocked=1', 'local_executed=2', 'unsettled_tasks=0']
+fix crash_recovery_return= 1 peer_return= 0 stderr= b'State restoration failed: code=16\n' settled= OK 1 7:1
+--- 3 nodes, 18 tasks, capacities 1, 2, 3 and 16
+main 1 [(2, 6, 0), (5, 6, 0), (9, 6, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 0, 0], "unsettled_tasks": [12, 12, 12], "udp_rx_frames": [198, 201, 201], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [1, 1, 1]}
+main 2 [(2, 12, 0), (5, 12, 0), (9, 12, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 0], "unsettled_tasks": [6, 6, 6], "udp_rx_frames": [144, 143, 140], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [2, 2, 2]}
+main 3 [(2, 18, 0), (5, 18, 0), (9, 18, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 6], "unsettled_tasks": [0, 0, 0], "udp_rx_frames": [88, 88, 86], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [3, 3, 3]}
+main 16 [(2, 18, 0), (5, 18, 0), (9, 18, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 6], "unsettled_tasks": [0, 0, 0], "udp_rx_frames": [152, 149, 143], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [16, 16, 16]}
+fix 1 [(2, 6, 0), (5, 6, 0), (9, 6, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 0, 0], "unsettled_tasks": [12, 12, 12], "udp_rx_frames": [198, 201, 201], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [1, 1, 1]}
+fix 2 [(2, 12, 0), (5, 12, 0), (9, 12, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 0], "unsettled_tasks": [6, 6, 6], "udp_rx_frames": [142, 142, 138], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [2, 2, 2]}
+fix 3 [(2, 18, 0), (5, 18, 0), (9, 18, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 6], "unsettled_tasks": [0, 0, 0], "udp_rx_frames": [91, 89, 90], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [3, 3, 3]}
+fix 16 [(2, 18, 0), (5, 18, 0), (9, 18, 0)] {"tasks_injected": [6, 6, 6], "local_executed": [6, 6, 6], "unsettled_tasks": [0, 0, 0], "udp_rx_frames": [154, 153, 153], "udp_dropped_sim": [0, 0, 0], "udp_auth_failures": [0, 0, 0], "peers_fenced": [0, 0, 0], "permits_conserved_total": [16, 16, 16]}

@@ -27,6 +27,7 @@
 
 #include "field_engine/crypto_crc.hpp"
 #include "field_engine/field_slab.hpp"
+#include "field_engine/outcome_verifier.hpp"
 #include "field_engine/permit_field.hpp"
 #include "field_engine/sink_interface.hpp"
 #include "field_engine/state_field.hpp"
@@ -355,23 +356,22 @@ void test_join_slabs_semilattice_properties_and_p0a() {
     const auto enc_right = encode_checked(a_bc.value);
     FE_CHECK(enc_left == enc_right);
 
-    // Also verify zero surviving tasks, two revokes (seq=1 SupersededByCoalesce with ts=0,
-    // seq=2 ExplicitCancel with ts=3000), and preserved CoalesceWatermark(cv=2, seq=2, tid=20).
+    // Under lazy coalesce, join_slabs preserves raw seq=1 TaskRecord (zero eager mutation to
+    // SupersededByCoalesce), seq=2 ExplicitCancel (ts=3000), and CoalesceWatermark(cv=2, seq=2, tid=20);
+    // lazy superseding is evaluated dynamically at StateField read/collection time.
     int task_cnt = 0;
     int rev_cnt = 0;
     int cw_cnt = 0;
     for (const auto& rec : ab_c.value.records) {
-        if (std::holds_alternative<TaskRecord>(rec)) {
+        if (const auto* t = std::get_if<TaskRecord>(&rec)) {
             ++task_cnt;
+            FE_CHECK_EQ(t->seq, 1U);
+            FE_CHECK_EQ(t->coalesce_version, 1U);
         } else if (const auto* r = std::get_if<RevokeTombstoneRecord>(&rec)) {
             ++rev_cnt;
-            if (r->target_seq == 1U) {
-                FE_CHECK_EQ(r->reason, RevokeReason::SupersededByCoalesce);
-                FE_CHECK_EQ(r->revoked_at_utc_ms, 0LL);
-            } else if (r->target_seq == 2U) {
-                FE_CHECK_EQ(r->reason, RevokeReason::ExplicitCancel);
-                FE_CHECK_EQ(r->revoked_at_utc_ms, 3000LL);
-            }
+            FE_CHECK_EQ(r->target_seq, 2U);
+            FE_CHECK_EQ(r->reason, RevokeReason::ExplicitCancel);
+            FE_CHECK_EQ(r->revoked_at_utc_ms, 3000LL);
         } else if (const auto* cw = std::get_if<CoalesceWatermarkRecord>(&rec)) {
             ++cw_cnt;
             FE_CHECK_EQ(cw->max_coalesce_version, 2U);
@@ -379,9 +379,19 @@ void test_join_slabs_semilattice_properties_and_p0a() {
             FE_CHECK_EQ(cw->max_task_id, 20U);
         }
     }
-    FE_CHECK_EQ(task_cnt, 0);
-    FE_CHECK_EQ(rev_cnt, 2);
+    FE_CHECK_EQ(task_cnt, 1);
+    FE_CHECK_EQ(rev_cnt, 1);
     FE_CHECK_EQ(cw_cnt, 1);
+
+    StateField sf_lazy;
+    FE_CHECK(sf_lazy.join_slab(ab_c.value).ok());
+    FE_CHECK(!sf_lazy.can_settle_execution(1U, 1U));
+    FE_CHECK(sf_lazy.can_settle_revocation(1U, 1U));
+    const auto lazy_revs = sf_lazy.collect_settleable_revokes(2000LL, 10U);
+    FE_CHECK_EQ(lazy_revs.size(), 1U);
+    FE_CHECK_EQ(lazy_revs[0].target_seq, 1U);
+    FE_CHECK_EQ(lazy_revs[0].reason, RevokeReason::SupersededByCoalesce);
+    FE_CHECK_EQ(lazy_revs[0].revoked_at_utc_ms, 0LL);
 
     // Subtle 3-way associativity check: ExplicitCancel with target_task_id=0 combined with
     // Task(cv=1, tid=10) and CoalesceWatermark(cv=2).
@@ -574,7 +584,7 @@ void test_join_slabs_semilattice_properties_and_p0a() {
             RevokeTombstoneRecord{5U, 1U, 501U, 10U, 150LL, RevokeReason::Unspecified, 9U, 8U});
         FieldSlab perm_e = make_base_slab(2U, HorizonLane::Near, 21U, 200LL);
         perm_e.records.emplace_back(
-            RevokeTombstoneRecord{5U, 1U, 502U, 11U, 120LL, RevokeReason::ExplicitCancel, 0U, 0U});
+            RevokeTombstoneRecord{5U, 1U, 502U, 10U, 120LL, RevokeReason::ExplicitCancel, 0U, 0U});
         auto pe_u = join_slabs(perm_e, perm_u);
         auto pu_e = join_slabs(perm_u, perm_e);
         FE_CHECK(pe_u.ok() && pu_e.ok());
@@ -585,7 +595,7 @@ void test_join_slabs_semilattice_properties_and_p0a() {
                 FE_CHECK_EQ(rv->reason, RevokeReason::ExplicitCancel);
                 FE_CHECK_EQ(rv->revoked_at_utc_ms, 150LL);
                 FE_CHECK_EQ(rv->target_task_id, 502U);
-                FE_CHECK_EQ(rv->target_due_bucket, 11U);
+                FE_CHECK_EQ(rv->target_due_bucket, 10U);
                 FE_CHECK_EQ(rv->superseded_coalesce_version, 0U);
                 FE_CHECK_EQ(rv->superseded_coalescing_key, 0U);
                 checked_perm = true;
@@ -609,11 +619,11 @@ void test_join_slabs_semilattice_properties_and_p0a() {
             TaskRecord{1U, 2U, 102U, 5U, 12U, ChannelKind::Delayed, 2U, {0xAA}});
         canonical.records.emplace_back(
             RevokeTombstoneRecord{1U, 1U, 101U, 10U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 5U});
-        canonical.records.emplace_back(EntityCursorRecord{1U, 0U, false, 0LL, 0LL});
+        canonical.records.emplace_back(EntityCursorRecord{2U, 1U, false, 0LL, 0LL});
         canonical.records.emplace_back(
             OwnershipLeaseRecord{12U, 1U, make_epoch_gen(1U, 1U), {{1U, 2U}}});
         canonical.records.emplace_back(PermitFluxRecord{1U, 2U, 0U, make_slot_gen(1U, 2U), 1U, 1U});
-        canonical.records.emplace_back(CoalesceWatermarkRecord{1U, 5U, 2U, 2U, 102U});
+        canonical.records.emplace_back(CoalesceWatermarkRecord{1U, 5U, 2U, 2U, 102U, 12U});
 
         auto joined = join_slabs(canonical, canonical);
         FE_CHECK(joined.ok());
@@ -1125,14 +1135,29 @@ void test_state_field_full() {
     FE_CHECK_EQ(closed2.value.retire_after_utc_ms, 18000LL);
     FE_CHECK_EQ(sf.active_coalesce_watermarks().size(), 1U);
 
-    // Before retire_after_utc_ms, entity 2 cursor and coalesce watermark stay intact
+    // Before retire_after_utc_ms, entity 2 cursor stays intact while watermarks <= W prune immediately
+    // (Pure Field-Theory Invariant 2a: grace-independent watermark pruning).
     (void)sf.prune_settled_buckets(100U, 17999LL);
-    FE_CHECK_EQ(sf.active_coalesce_watermarks().size(), 1U);
+    FE_CHECK(sf.active_coalesce_watermarks().empty());
+    bool found_entity2_before_retire = false;
+    for (const auto& cur : sf.active_cursors()) {
+        if (cur.entity_id == 2U) {
+            found_entity2_before_retire = true;
+        }
+    }
+    FE_CHECK(found_entity2_before_retire);
 
-    // At retire_after_utc_ms, entity 2 cursor and its coalesce watermark retire together
+    // At retire_after_utc_ms, entity 2 cursor retires cleanly.
     const std::size_t pruned = sf.prune_settled_buckets(100U, 18000LL);
     FE_CHECK(pruned >= 1U);
     FE_CHECK(sf.active_coalesce_watermarks().empty());
+    bool found_entity2_after_retire = false;
+    for (const auto& cur : sf.active_cursors()) {
+        if (cur.entity_id == 2U) {
+            found_entity2_after_retire = true;
+        }
+    }
+    FE_CHECK(!found_entity2_after_retire);
 
     // Order-independent StateField join_slab (P0-A across two separate StateField instances)
     StateField sf_a(cfg);
@@ -1479,16 +1504,18 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
 
     // Predecessor barrier: seq=2 rejected before seq=1 settles
     TaskRecord t2{10U, 2U, 502U, 0U, 100U, ChannelKind::Immediate, 0U, {2U}};
-    FE_CHECK_EQ(sink.try_execute(t2, fence_b100_n1, 1000LL).status.code,
+    FE_CHECK_EQ(sink.try_execute(t2, fence_b100_n1, 201000LL).status.code,
                 StatusCode::PredecessorUnsettled);
 
     // Begin execution on slot 0
-    FE_CHECK(sink.begin_execute(t1, fence_b100_n1, 1000LL).status.ok());
+    const auto begun_t1 = sink.begin_execute(t1, fence_b100_n1, 201000LL);
+    FE_CHECK(begun_t1.status.ok());
+    fence_b100_n1.execution_ticket = begun_t1.execution_ticket;
 
     // While t1 is in-flight:
     // 1. Concurrent try_revoke on t1 MUST fail with InFlightConflict
-    RevokeTombstoneRecord rv1{10U, 1U, 501U, 100U, 1001LL, RevokeReason::ExplicitCancel};
-    FE_CHECK_EQ(sink.try_revoke(rv1, fence_b100_n1, 1001LL).status.code,
+    RevokeTombstoneRecord rv1{10U, 1U, 501U, 100U, 201001LL, RevokeReason::ExplicitCancel};
+    FE_CHECK_EQ(sink.try_revoke(rv1, fence_b100_n1, 201001LL).status.code,
                 StatusCode::InFlightConflict);
 
     // 2. Concurrent try_claim_slot takeover on slot 0 MUST fail with InFlightConflict
@@ -1500,7 +1527,7 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
     // 3. Unrelated slot 1 and unrelated bucket 200 are NOT blocked (zero global drain!)
     TaskRecord other_bucket{20U, 1U, 601U, 0U, 200U, ChannelKind::Immediate, 0U, {9U}};
     SinkFenceToken fence_b200_n1{1U, make_epoch_gen(1U, 1U), 200U, 1U, s1_n1};
-    auto exec_other = sink.try_execute(other_bucket, fence_b200_n1, 1002LL);
+    auto exec_other = sink.try_execute(other_bucket, fence_b200_n1, 201002LL);
     FE_CHECK(exec_other.status.ok());
     FE_CHECK_EQ(exec_other.terminal_outcome, TerminalOutcome::Executed);
 
@@ -1511,7 +1538,7 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
     FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Executed);
 
     // After execution, revoke MUST fail with ConflictExecuted
-    auto rev_after = sink.try_revoke(rv1, fence_b100_n1, 1005LL);
+    auto rev_after = sink.try_revoke(rv1, fence_b100_n1, 201005LL);
     FE_CHECK_EQ(rev_after.status.code, StatusCode::ConflictExecuted);
     FE_CHECK_EQ(rev_after.terminal_outcome, TerminalOutcome::Executed);
 
@@ -1521,23 +1548,23 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
     // Per-bucket fencing: node 2 takes bucket 100 at higher epoch; stale node 1 rejected on bucket 100
     // while node 1 can STILL execute on unrelated bucket 200!
     SinkFenceToken fence_b100_n2{2U, next_ballot_above(fence_b100_n1.owner_gen, 2U), 100U, 0U, s0_n2};
-    RevokeTombstoneRecord rv2{10U, 2U, 502U, 100U, 1010LL, RevokeReason::ExplicitCancel};
-    auto rev2_res = sink.try_revoke(rv2, fence_b100_n2, 1010LL);
+    RevokeTombstoneRecord rv2{10U, 2U, 502U, 100U, 201010LL, RevokeReason::ExplicitCancel};
+    auto rev2_res = sink.try_revoke(rv2, fence_b100_n2, 201010LL);
     FE_CHECK(rev2_res.status.ok());
     FE_CHECK_EQ(rev2_res.terminal_outcome, TerminalOutcome::Revoked);
 
     // Executing revoked t2 returns ConflictRevoked
-    FE_CHECK_EQ(sink.try_execute(t2, fence_b100_n2, 1011LL).status.code,
+    FE_CHECK_EQ(sink.try_execute(t2, fence_b100_n2, 201011LL).status.code,
                 StatusCode::ConflictRevoked);
 
     // Stale node 1 on bucket 100 returns StaleGeneration
     TaskRecord t3{10U, 3U, 503U, 0U, 100U, ChannelKind::Immediate, 0U, {}};
-    FE_CHECK_EQ(sink.try_execute(t3, fence_b100_n1, 1012LL).status.code,
+    FE_CHECK_EQ(sink.try_execute(t3, fence_b100_n1, 201012LL).status.code,
                 StatusCode::StaleGeneration);
 
     // Node 1 on bucket 200 STILL succeeds (per-bucket isolation!)
     TaskRecord b200_seq2{20U, 2U, 602U, 0U, 200U, ChannelKind::Immediate, 0U, {}};
-    FE_CHECK(sink.try_execute(b200_seq2, fence_b200_n1, 1013LL).status.ok());
+    FE_CHECK(sink.try_execute(b200_seq2, fence_b200_n1, 201013LL).status.ok());
 
     // Multi-threaded in-flight race using set_in_flight_hook
     std::atomic<bool> saw_revoke_conflict{false};
@@ -1547,8 +1574,8 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
     sink.set_in_flight_hook([&](const TaskRecord& active_task, const SinkFenceToken& active_fence) {
         std::thread racer([&]() {
             RevokeTombstoneRecord rv{active_task.entity_id, active_task.seq, active_task.task_id,
-                                     active_task.due_bucket, 2000LL, RevokeReason::ExplicitCancel};
-            if (sink.try_revoke(rv, active_fence, 2000LL).status.code == StatusCode::InFlightConflict) {
+                                     active_task.due_bucket, 202000LL, RevokeReason::ExplicitCancel};
+            if (sink.try_revoke(rv, active_fence, 202000LL).status.code == StatusCode::InFlightConflict) {
                 saw_revoke_conflict.store(true);
             }
             if (sink.try_claim_slot(active_fence.permit_slot_id, s0_n3, 3U).status.code ==
@@ -1558,7 +1585,7 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
         });
         racer.join();
     });
-    auto mt_res = sink.try_execute(t3_exec, fence_b100_n2, 2000LL);
+    auto mt_res = sink.try_execute(t3_exec, fence_b100_n2, 202000LL);
     sink.set_in_flight_hook({});
     FE_CHECK(mt_res.status.ok());
     FE_CHECK(saw_revoke_conflict.load());
@@ -1570,7 +1597,7 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
     FE_CHECK_EQ(sink.query_bucket_gen(100U).value, 0U);
     FE_CHECK(sink.query_bucket_gen(200U).value > 0U);
     TaskRecord below_gc{10U, 4U, 504U, 0U, 100U, ChannelKind::Immediate, 0U, {}};
-    FE_CHECK_EQ(sink.try_execute(below_gc, fence_b100_n2, 3000LL).status.code,
+    FE_CHECK_EQ(sink.try_execute(below_gc, fence_b100_n2, 203000LL).status.code,
                 StatusCode::BelowGcWatermark);
 
     // Group 5b: Sink regressions (fence bump before early returns and in-flight GC guard)
@@ -1589,26 +1616,28 @@ void test_sink_interface_fencing_inflight_and_concurrency() {
 
         TaskRecord t_seq1{50U, 1U, 5001U, 0U, 150U, ChannelKind::Immediate, 0U, {}};
         TaskRecord t_seq3{50U, 3U, 5003U, 0U, 150U, ChannelKind::Immediate, 0U, {}};
-        FE_CHECK(s2.try_execute(t_seq1, f_n1, 1000LL).status.ok());
+        FE_CHECK(s2.try_execute(t_seq1, f_n1, 201000LL).status.ok());
 
         // Node 2 sends try_execute(seq=3) -> fails with PredecessorUnsettled, BUT MUST still bump bucket 150 fence to g2!
-        FE_CHECK_EQ(s2.try_execute(t_seq3, f_n2, 1001LL).status.code, StatusCode::PredecessorUnsettled);
+        FE_CHECK_EQ(s2.try_execute(t_seq3, f_n2, 201001LL).status.code, StatusCode::PredecessorUnsettled);
         FE_CHECK_EQ(s2.query_bucket_gen(150U).value, g2);
         // Stale Node 1 on bucket 150 is now immediately fenced!
         TaskRecord t_seq2{50U, 2U, 5002U, 0U, 150U, ChannelKind::Immediate, 0U, {}};
-        FE_CHECK_EQ(s2.try_execute(t_seq2, f_n1, 1002LL).status.code, StatusCode::StaleGeneration);
+        FE_CHECK_EQ(s2.try_execute(t_seq2, f_n1, 201002LL).status.code, StatusCode::StaleGeneration);
 
         // Same for try_revoke returning ConflictExecuted with higher epoch g3: must bump bucket fence!
         const EpochGen g3 = next_ballot_above(g2, 3U);
         SinkFenceToken f_n3{3U, g3, 150U, 0U, 0U};
-        RevokeTombstoneRecord rv_done{50U, 1U, 5001U, 150U, 1003LL, RevokeReason::ExplicitCancel};
-        FE_CHECK_EQ(s2.try_revoke(rv_done, f_n3, 1003LL).status.code, StatusCode::ConflictExecuted);
+        RevokeTombstoneRecord rv_done{50U, 1U, 5001U, 150U, 201003LL, RevokeReason::ExplicitCancel};
+        FE_CHECK_EQ(s2.try_revoke(rv_done, f_n3, 201003LL).status.code, StatusCode::ConflictExecuted);
         FE_CHECK_EQ(s2.query_bucket_gen(150U).value, g3);
 
         // advance_gc_watermark rejects advancing across an in-flight bucket
         TaskRecord t_inf{51U, 1U, 5101U, 0U, 160U, ChannelKind::Immediate, 0U, {}};
         SinkFenceToken f_inf{2U, g2, 160U, 1U, sg2};
-        FE_CHECK(s2.begin_execute(t_inf, f_inf, 1010LL).status.ok());
+        const auto begun_inf = s2.begin_execute(t_inf, f_inf, 201010LL);
+        FE_CHECK(begun_inf.status.ok());
+        f_inf.execution_ticket = begun_inf.execution_ticket;
         FE_CHECK_EQ(s2.advance_gc_watermark(160U, g3).code, StatusCode::InFlightConflict);
         FE_CHECK_EQ(s2.query_gc_watermark().value, 0U);
         FE_CHECK(s2.complete_execute(t_inf, f_inf).status.ok());
@@ -2635,8 +2664,21 @@ void test_stage3_round2_regressions() {
         FE_CHECK_EQ(decode_slab(v1_bytes).status.code, StatusCode::CorruptedFrame);
     }
 
-    // StateField::join_slab vs join_slabs equivalence under active GC watermark
+    // StateField::join_slab vs join_slabs cross-horizon equivalence under active GC watermark:
+    // - Entries with due_bucket <= W annihilate cleanly at the gate (0 cursors, 0 watermarks).
+    // - Cross-horizon coalescing (due=40 cv=5 vs due=60 cv=2 under W=50) converges identically
+    //   between sequential P_W(sx) join P_W(sy) and pre-merged P_W(sx join sy).
     {
+        FieldSlab s_past = make_base_slab(1U, HorizonLane::Near, 1U, 100LL);
+        s_past.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 5U, {5U}});
+        StateField sf_past;
+        sf_past.set_confirmed_gc_watermark(50U);
+        FE_CHECK(sf_past.join_slab(s_past).ok());
+        // First-gate horizon annihilation: past-horizon task MUST NOT resurrect cursor or watermark.
+        FE_CHECK(sf_past.active_cursors().empty());
+        FE_CHECK(sf_past.active_coalesce_watermarks().empty());
+        FE_CHECK(sf_past.known_seq_vector().empty());
+
         FieldSlab sx = make_base_slab(1U, HorizonLane::Near, 1U, 100LL);
         sx.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 5U, {5U}});
         FieldSlab sy = make_base_slab(2U, HorizonLane::Near, 2U, 200LL);
@@ -2646,10 +2688,7 @@ void test_stage3_round2_regressions() {
         StateField sf_a;
         sf_a.set_confirmed_gc_watermark(50U);
         FE_CHECK(sf_a.join_slab(sx).ok());
-        // Pruned task at bucket 40 MUST NOT resurrect a cursor for entity 1, yet MUST record watermark v5
-        FE_CHECK(sf_a.active_cursors().empty());
-        FE_CHECK_EQ(sf_a.active_coalesce_watermarks().size(), 1U);
-        FE_CHECK_EQ(sf_a.active_coalesce_watermarks()[0].max_coalesce_version, 5U);
+        FE_CHECK(sf_a.active_coalesce_watermarks().empty());
         FE_CHECK(sf_a.join_slab(sy).ok());
 
         // Path B: feed join_slabs(sx, sy) into sf_b with identical gc_wm=50
@@ -2659,15 +2698,45 @@ void test_stage3_round2_regressions() {
         sf_b.set_confirmed_gc_watermark(50U);
         FE_CHECK(sf_b.join_slab(merged.value).ok());
 
-        // Both paths MUST converge identically: task (1, 2) is superseded, 0 unsettled tasks
-        FE_CHECK(sf_a.unsettled_tasks().empty());
-        FE_CHECK(sf_b.unsettled_tasks().empty());
-        FE_CHECK_EQ(sf_a.unsettled_revokes().size(), 1U);
-        FE_CHECK_EQ(sf_b.unsettled_revokes().size(), 1U);
-        FE_CHECK_EQ(sf_a.unsettled_revokes()[0].reason, RevokeReason::SupersededByCoalesce);
-        FE_CHECK_EQ(sf_b.unsettled_revokes()[0].reason, RevokeReason::SupersededByCoalesce);
-        FE_CHECK_EQ(sf_a.active_coalesce_watermarks()[0].max_coalesce_version,
-                    sf_b.active_coalesce_watermarks()[0].max_coalesce_version);
+        // Both paths MUST converge identically: past task (due=40) annihilated, task (1, 2) live at 60.
+        FE_CHECK_EQ(sf_a.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(sf_b.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(sf_a.unsettled_tasks()[0].due_bucket, 60U);
+        FE_CHECK_EQ(sf_b.unsettled_tasks()[0].due_bucket, 60U);
+        FE_CHECK(sf_a.unsettled_revokes().empty());
+        FE_CHECK(sf_b.unsettled_revokes().empty());
+        FE_CHECK_EQ(sf_a.active_coalesce_watermarks().size(), 1U);
+        FE_CHECK_EQ(sf_b.active_coalesce_watermarks().size(), 1U);
+        FE_CHECK_EQ(sf_a.active_coalesce_watermarks()[0].max_coalesce_version, 2U);
+        FE_CHECK_EQ(sf_b.active_coalesce_watermarks()[0].max_coalesce_version, 2U);
+
+        // Positive control below W (W=30): both paths keep raw tasks intact and lazily supersede
+        // task (1, 2) via watermark v5 at witness_due_bucket=40.
+        StateField sf_low_a;
+        sf_low_a.set_confirmed_gc_watermark(30U);
+        FE_CHECK(sf_low_a.join_slab(sx).ok());
+        FE_CHECK(sf_low_a.join_slab(sy).ok());
+        StateField sf_low_b;
+        sf_low_b.set_confirmed_gc_watermark(30U);
+        FE_CHECK(sf_low_b.join_slab(merged.value).ok());
+        FE_CHECK_EQ(sf_low_a.unsettled_tasks().size(), 2U);
+        FE_CHECK_EQ(sf_low_b.unsettled_tasks().size(), 2U);
+        FE_CHECK(sf_low_a.unsettled_revokes().empty());
+        FE_CHECK(sf_low_b.unsettled_revokes().empty());
+        const auto low_due_a = sf_low_a.collect_due_tasks(65000LL, 10U);
+        const auto low_due_b = sf_low_b.collect_due_tasks(65000LL, 10U);
+        FE_CHECK_EQ(low_due_a.size(), 1U);
+        FE_CHECK_EQ(low_due_b.size(), 1U);
+        FE_CHECK_EQ(low_due_a[0].due_bucket, 40U);
+        FE_CHECK_EQ(low_due_b[0].due_bucket, 40U);
+        FE_CHECK(sf_low_a.record_settlement(1U, 1U, 45000LL).ok());
+        FE_CHECK(sf_low_b.record_settlement(1U, 1U, 45000LL).ok());
+        const auto low_rev_a = sf_low_a.collect_settleable_revokes(45000LL, 10U);
+        const auto low_rev_b = sf_low_b.collect_settleable_revokes(45000LL, 10U);
+        FE_CHECK_EQ(low_rev_a.size(), 1U);
+        FE_CHECK_EQ(low_rev_b.size(), 1U);
+        FE_CHECK_EQ(low_rev_a[0].reason, RevokeReason::SupersededByCoalesce);
+        FE_CHECK_EQ(low_rev_b[0].reason, RevokeReason::SupersededByCoalesce);
     }
 
     // Uniform BucketId == 0 rejection across all layers,
@@ -2724,9 +2793,8 @@ void test_stage3_round2_regressions() {
         FE_CHECK_EQ(sink0.fence_bucket(0U, make_epoch_gen(1U, 1U)).code, StatusCode::InvalidArgument);
     }
 
-    // StateField recovery replay (join_slab_for_recovery + finish_recovery_replay) excludes
-    // closed & fully-settled entities from final live max_active_entities, while normal
-    // join_slab strictly bounds resident cursors_.size() <= max_active_entities.
+    // StateField recovery replay (join_slab_for_recovery + finish_recovery_replay) strictly enforces
+    // resident distinct active entities <= max_active_entities after GC/evaporation (no silent overflow).
     {
         StateField sf_cap(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/2U});
         FieldSlab replay = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
@@ -2734,18 +2802,23 @@ void test_stage3_round2_regressions() {
         replay.records.emplace_back(EntityCursorRecord{1U, 1U, true, 1000LL, 6000LL});
         replay.records.emplace_back(TaskRecord{2U, 1U, 21U, 0U, 10U, ChannelKind::Immediate, 0U, {}});
         replay.records.emplace_back(EntityCursorRecord{2U, 1U, true, 1000LL, 6000LL});
-        replay.records.emplace_back(TaskRecord{3U, 1U, 31U, 0U, 10U, ChannelKind::Immediate, 0U, {}});
+        replay.records.emplace_back(TaskRecord{3U, 1U, 31U, 0U, 20U, ChannelKind::Immediate, 0U, {}});
         // Normal join_slab rejects 3 resident cursors under cap=2
         FE_CHECK_EQ(sf_cap.join_slab(replay).code, StatusCode::FragmentBufferFull);
-        // Recovery replay absorbs and passes final live active entity check (1 live <= 2)
+        // Recovery replay absorbs temporarily; without W >= 10 & grace elapsed, 3 resident entities fail cap=2.
         FE_CHECK(sf_cap.join_slab_for_recovery(replay).ok());
-        FE_CHECK(sf_cap.finish_recovery_replay().ok());
+        FE_CHECK_EQ(sf_cap.finish_recovery_replay(0LL).code, StatusCode::FragmentBufferFull);
+        // Once W >= 10 and grace (6000ms) elapses, entities 1 & 2 evaporate cleanly -> 1 resident <= 2.
+        sf_cap.set_confirmed_gc_watermark(10U);
+        FE_CHECK(sf_cap.finish_recovery_replay(6000LL).ok());
+        FE_CHECK_EQ(sf_cap.active_entity_count(), 1U);
         FE_CHECK_EQ(sf_cap.unsettled_tasks().size(), 1U);
         FE_CHECK_EQ(sf_cap.unsettled_tasks()[0].entity_id, 3U);
     }
 
-    // prune_settled_buckets scrubs retired entities from
-    // surviving bucket_leases_[*].known_seq_vector.
+    // Non-destructive evaporation (Pure Field-Theory Invariant 2b): retiring entity 1 at W=20
+    // MUST NOT destructively scrub surviving future Lease(50) while 50 > W; known_seq_[1] clears
+    // once W advances to 50 and Lease(50) expires naturally.
     {
         StateField sf_scrub(StateFieldConfig{1000LL, 250LL, 5000LL, 100U});
         FE_CHECK(sf_scrub.submit_task(TaskRecord{1U, 1U, 11U, 0U, 10U, ChannelKind::Immediate, 0U, {}}, 1000LL).ok());
@@ -2759,15 +2832,26 @@ void test_stage3_round2_regressions() {
             OwnershipLeaseRecord{50U, 1U, make_epoch_gen(1U, 1U), {{1U, 1U}, {2U, 1U}}});
         FE_CHECK(sf_scrub.join_slab(lease_slab).ok());
 
-        // Retire entity 1 at gc_wm=20, now=7000 (>= retire_after=6002)
+        // Retire entity 1 at gc_wm=20, now=7000 (>= retire_after=6002): cursor retires, Lease(50) stays intact.
         const std::size_t pruned = sf_scrub.prune_settled_buckets(20U, 7000LL);
         FE_CHECK(pruned > 0U);
+        FE_CHECK_EQ(sf_scrub.active_entity_count(), 1U);
         const auto leases = sf_scrub.all_bucket_leases();
         FE_CHECK_EQ(leases.size(), 1U);
         FE_CHECK_EQ(leases[0].bucket_id, 50U);
-        FE_CHECK_EQ(leases[0].known_seq_vector.size(), 1U);
-        FE_CHECK_EQ(leases[0].known_seq_vector[0].entity_id, 2U);
-        FE_CHECK_EQ(leases[0].known_seq_vector[0].known_seq, 1U);
+        FE_CHECK_EQ(leases[0].known_seq_vector.size(), 2U);
+
+        // Once entity 2 settles and W reaches 50, Lease(50) expires and known_seq_[1] clears cleanly.
+        FE_CHECK(sf_scrub.record_settlement(2U, 1U, 51000LL).ok());
+        FE_CHECK(sf_scrub.prune_settled_buckets(50U, 51000LL) > 0U);
+        FE_CHECK(sf_scrub.all_bucket_leases().empty());
+        bool found_e1_known = false;
+        for (const auto& kv : sf_scrub.known_seq_vector()) {
+            if (kv.entity_id == 1U) {
+                found_e1_known = true;
+            }
+        }
+        FE_CHECK(!found_e1_known);
     }
 
     // Sink exception rollback and explicit bucket fencing:
@@ -2786,7 +2870,7 @@ void test_stage3_round2_regressions() {
         });
         bool caught = false;
         try {
-            (void)sink.try_execute(t1, f1, 1000LL);
+            (void)sink.try_execute(t1, f1, 61000LL);
         } catch (const std::runtime_error&) {
             caught = true;
         }
@@ -2795,7 +2879,7 @@ void test_stage3_round2_regressions() {
 
         // Slot 0 and (10, 1) MUST be cleanly rolled back (neither stuck in-flight nor Executed)
         FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Pending);
-        FE_CHECK(sink.try_execute(t1, f1, 1001LL).status.ok());
+        FE_CHECK(sink.try_execute(t1, f1, 61001LL).status.ok());
         FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Executed);
 
         // Explicit fence_bucket raises bucket 60 fence immediately without executing/revoking any task
@@ -2808,10 +2892,10 @@ void test_stage3_round2_regressions() {
         // Stale Node 1 on bucket 60 rejected immediately, while Node 1 on bucket 50 still works
         TaskRecord t_b60{20U, 1U, 2001U, 0U, 60U, ChannelKind::Immediate, 0U, {}};
         SinkFenceToken stale_b60{1U, g1, 60U, 0U, sg1};
-        FE_CHECK_EQ(sink.try_execute(t_b60, stale_b60, 1002LL).status.code,
+        FE_CHECK_EQ(sink.try_execute(t_b60, stale_b60, 61002LL).status.code,
                     StatusCode::StaleGeneration);
         TaskRecord t_b50_2{10U, 2U, 1002U, 0U, 50U, ChannelKind::Immediate, 0U, {}};
-        FE_CHECK(sink.try_execute(t_b50_2, f1, 1003LL).status.ok());
+        FE_CHECK(sink.try_execute(t_b50_2, f1, 61003LL).status.ok());
         // Slot 0 can also be claimed cleanly by Node 2 (proving no leaked in-flight state)
         FE_CHECK(sink.try_claim_slot(0U, sg2, 2U).status.ok());
         // fence_bucket <= gc_watermark returns BelowGcWatermark
@@ -3009,15 +3093,23 @@ void test_stage3_final_surgical_regressions() {
         FE_CHECK_EQ(handoffs[0].owner_node_id, 1U);
     }
 
-    // 5. P1: due_bucket-first non_permanent_precedes guarantees P_W(x join y) == P_W(x) join P_W(y)
-    //    across GC watermark W for competing same-(entity_id, seq) tasks in different buckets.
+    // 5. P1: version-first non_permanent_precedes + watermark skyline guarantees
+    //    exact cross-horizon P_W(x join y) == P_W(x) join P_W(y) (due=40 cv=5 vs due=60 cv=2 at W=50).
     {
+        FieldSlab s_past = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        s_past.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 5U, {0x01U}});
+        StateField sf_past;
+        sf_past.set_confirmed_gc_watermark(50U);
+        FE_CHECK(sf_past.join_slab(s_past).ok());
+        FE_CHECK(sf_past.active_cursors().empty());
+        FE_CHECK(sf_past.active_coalesce_watermarks().empty());
+
         FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
         s1.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 5U, {0x01U}});
         FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
         s2.records.emplace_back(TaskRecord{1U, 1U, 102U, 7U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
 
-        // Path A: sequential absorption under gc_watermark = 50
+        // Path A: sequential absorption under gc_watermark = 50 (s1 <= W annihilates, s2 survives)
         StateField sf_seq;
         sf_seq.set_confirmed_gc_watermark(50U);
         FE_CHECK(sf_seq.join_slab(s1).ok());
@@ -3037,11 +3129,27 @@ void test_stage3_final_surgical_regressions() {
         auto enc_b = encode_slab(snap_b.value);
         FE_CHECK(enc_a.ok() && enc_b.ok());
         FE_CHECK(enc_a.value == enc_b.value);
-        // Surviving bucket-60 record MUST be superseded by watermark v5 (not lost)
-        FE_CHECK(sf_seq.unsettled_tasks().empty());
-        FE_CHECK_EQ(sf_seq.unsettled_revokes().size(), 1U);
-        FE_CHECK_EQ(sf_seq.unsettled_revokes()[0].reason, RevokeReason::SupersededByCoalesce);
-        FE_CHECK_EQ(sf_seq.unsettled_revokes()[0].target_due_bucket, 60U);
+        // Cross-horizon P_50 homomorphism: bucket-40 record annihilated, bucket-60 record live.
+        FE_CHECK_EQ(sf_seq.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(sf_seq.unsettled_tasks()[0].due_bucket, 60U);
+        FE_CHECK(sf_seq.unsettled_revokes().empty());
+        FE_CHECK_EQ(sf_seq.collect_due_tasks(65000LL, 16U).size(), 1U);
+        FE_CHECK_EQ(sf_pre.collect_due_tasks(65000LL, 16U).size(), 1U);
+
+        // Positive control below W (W=30): bucket-40 (v5) wins over bucket-60 (v2) identically.
+        StateField sf_low_seq;
+        sf_low_seq.set_confirmed_gc_watermark(30U);
+        FE_CHECK(sf_low_seq.join_slab(s1).ok());
+        FE_CHECK(sf_low_seq.join_slab(s2).ok());
+        StateField sf_low_pre;
+        sf_low_pre.set_confirmed_gc_watermark(30U);
+        FE_CHECK(sf_low_pre.join_slab(merged.value).ok());
+        auto due_low_seq = sf_low_seq.collect_due_tasks(65000LL, 16U);
+        auto due_low_pre = sf_low_pre.collect_due_tasks(65000LL, 16U);
+        FE_CHECK_EQ(due_low_seq.size(), 1U);
+        FE_CHECK_EQ(due_low_pre.size(), 1U);
+        FE_CHECK_EQ(due_low_seq[0].due_bucket, 40U);
+        FE_CHECK_EQ(due_low_pre[0].due_bucket, 40U);
     }
 
     // 6. P1: restore_recovered_state guards causal predecessor continuity across GC floor
@@ -3107,9 +3215,15 @@ void test_stage3_final_surgical_regressions() {
         far_slab.records.emplace_back(TaskRecord{1U, 1U, 11U, 0U, 50U, ChannelKind::Delayed, 0U, {}});
         far_slab.records.emplace_back(EntityCursorRecord{1U, 1U, true, 1500LL, 6500LL});
 
+        // Pure entity-scoped TTL retirement + strict post-recovery resident capacity bound:
+        // before entity 1's retire_after_utc_ms=6500 elapses (now=6000), 2 resident entities
+        // exceed cap=1 so finish_recovery_replay fails closed. Once now=7000 >= 6500,
+        // finish_recovery_replay(7000LL) retires entity 1 cleanly and succeeds with 1 resident entity.
         StateField rec_sf(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/1U});
         FE_CHECK(rec_sf.join_slab_for_recovery(near_slab).ok());
         FE_CHECK(rec_sf.join_slab_for_recovery(far_slab).ok());
+        FE_CHECK_EQ(rec_sf.finish_recovery_replay(6000LL).code, StatusCode::FragmentBufferFull);
+        FE_CHECK_EQ(rec_sf.active_entity_count(), 2U);
         FE_CHECK(rec_sf.finish_recovery_replay(7000LL).ok());
         FE_CHECK_EQ(rec_sf.active_entity_count(), 1U);
         FE_CHECK_EQ(rec_sf.unsettled_tasks().size(), 1U);
@@ -3123,6 +3237,2025 @@ void test_stage3_final_surgical_regressions() {
         FE_CHECK(over_sf.join_slab_for_recovery(near_slab).ok());
         FE_CHECK_EQ(over_sf.finish_recovery_replay(7000LL).code, StatusCode::FragmentBufferFull);
     }
+}
+
+void test_stage2_1_algebraic_and_seal_foundations() {
+    // 10.1 (Fix N1): Shared version-first non-permanent total order
+    // Upgrading (due=60, cv=1) -> (due=40, cv=2) on the same (entity_id, seq, coalescing_key)
+    // MUST keep v2 alive in both join_slabs and StateField regardless of arrival order.
+    {
+        FieldSlab s_v1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        s_v1.records.emplace_back(TaskRecord{1U, 1U, 100U, 7U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+        FieldSlab s_v2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+        s_v2.records.emplace_back(TaskRecord{1U, 1U, 101U, 7U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+
+        auto j12 = join_slabs(s_v1, s_v2);
+        auto j21 = join_slabs(s_v2, s_v1);
+        FE_CHECK(j12.ok() && j21.ok());
+        FE_CHECK(encode_checked(j12.value) == encode_checked(j21.value));
+        auto j_idem = join_slabs(j12.value, j12.value);
+        FE_CHECK(j_idem.ok());
+        FE_CHECK(encode_checked(j_idem.value) == encode_checked(j12.value));
+
+        StateField sf_ab;
+        FE_CHECK(sf_ab.join_slab(s_v1).ok());
+        FE_CHECK(sf_ab.join_slab(s_v2).ok());
+        StateField sf_ba;
+        FE_CHECK(sf_ba.join_slab(s_v2).ok());
+        FE_CHECK(sf_ba.join_slab(s_v1).ok());
+
+        auto snap_ab = sf_ab.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+        auto snap_ba = sf_ba.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+        FE_CHECK(snap_ab.ok() && snap_ba.ok());
+        FE_CHECK(encode_checked(snap_ab.value) == encode_checked(snap_ba.value));
+
+        FE_CHECK_EQ(sf_ab.unsettled_tasks().size(), 2U);
+        const auto due_ab = sf_ab.collect_due_tasks(65000LL, 10U);
+        FE_CHECK_EQ(due_ab.size(), 1U);
+        FE_CHECK_EQ(due_ab[0].task_id, 101U);
+        FE_CHECK_EQ(due_ab[0].coalesce_version, 2U);
+        FE_CHECK_EQ(due_ab[0].due_bucket, 40U);
+
+        // Same-bucket version-first check: (due=40, cv=2) strictly dominates (due=40, cv=1)
+        FieldSlab same_b_v1 = make_base_slab(1U, HorizonLane::Near, 3U, 1002LL);
+        same_b_v1.records.emplace_back(
+            RevokeTombstoneRecord{2U, 1U, 200U, 40U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 9U});
+        FieldSlab same_b_v2 = make_base_slab(2U, HorizonLane::Near, 4U, 1003LL);
+        same_b_v2.records.emplace_back(
+            TaskRecord{2U, 1U, 201U, 9U, 40U, ChannelKind::Delayed, 2U, {0x22U}});
+        auto sb12 = join_slabs(same_b_v1, same_b_v2);
+        auto sb21 = join_slabs(same_b_v2, same_b_v1);
+        FE_CHECK(sb12.ok() && sb21.ok());
+        FE_CHECK(encode_checked(sb12.value) == encode_checked(sb21.value));
+        StateField sf_same_b;
+        FE_CHECK(sf_same_b.join_slab(same_b_v1).ok());
+        FE_CHECK(sf_same_b.join_slab(same_b_v2).ok());
+        FE_CHECK_EQ(sf_same_b.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(sf_same_b.unsettled_tasks()[0].task_id, 201U);
+        FE_CHECK(sf_same_b.unsettled_revokes().empty());
+
+        // Single-switch negative control (N1): flipping version order so due=60 has cv=3 > due=40 cv=2
+        // MUST keep due=60 (cv=3) alive and supersede due=40 (cv=2).
+        FieldSlab s_v3 = make_base_slab(3U, HorizonLane::Near, 5U, 1004LL);
+        s_v3.records.emplace_back(TaskRecord{3U, 1U, 300U, 7U, 60U, ChannelKind::Delayed, 3U, {0x03U}});
+        FieldSlab s_v2_lo = make_base_slab(4U, HorizonLane::Near, 6U, 1005LL);
+        s_v2_lo.records.emplace_back(TaskRecord{3U, 1U, 301U, 7U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+        StateField sf_neg;
+        FE_CHECK(sf_neg.join_slab(s_v3).ok());
+        FE_CHECK(sf_neg.join_slab(s_v2_lo).ok());
+        FE_CHECK_EQ(sf_neg.unsettled_tasks().size(), 2U);
+        const auto due_neg = sf_neg.collect_due_tasks(65000LL, 10U);
+        FE_CHECK_EQ(due_neg.size(), 1U);
+        FE_CHECK_EQ(due_neg[0].task_id, 300U);
+        FE_CHECK_EQ(due_neg[0].coalesce_version, 3U);
+        FE_CHECK_EQ(due_neg[0].due_bucket, 60U);
+    }
+
+    auto known_seq_equal = [](const std::vector<EntityKnownSeq>& lhs,
+                              const std::vector<EntityKnownSeq>& rhs) -> bool {
+        if (lhs.size() != rhs.size()) {
+            return false;
+        }
+        for (std::size_t i = 0U; i < lhs.size(); ++i) {
+            if (lhs[i].entity_id != rhs[i].entity_id || lhs[i].known_seq != rhs[i].known_seq) {
+                return false;
+            }
+        }
+        return true;
+    };
+
+    // 10.2 (Fix T2 & B5): 3D StepBucketKey coordinate & exact GC homomorphism P_W(X join Y) == P_W(X) join P_W(Y)
+    {
+        auto check_gc_homomorphism = [&](const FieldSlab& x, const FieldSlab& y,
+                                         const std::vector<BucketId>& watermarks) {
+            auto xy = join_slabs(x, y);
+            auto yx = join_slabs(y, x);
+            FE_CHECK(xy.ok() && yx.ok());
+            FE_CHECK(encode_checked(xy.value) == encode_checked(yx.value));
+            for (const BucketId w : watermarks) {
+                StateField lhs;
+                lhs.set_confirmed_gc_watermark(w);
+                FE_CHECK(lhs.join_slab(xy.value).ok());
+
+                StateField rhs;
+                rhs.set_confirmed_gc_watermark(w);
+                FE_CHECK(rhs.join_slab(x).ok());
+                FE_CHECK(rhs.join_slab(y).ok());
+
+                StateField rhs_rev;
+                rhs_rev.set_confirmed_gc_watermark(w);
+                FE_CHECK(rhs_rev.join_slab(y).ok());
+                FE_CHECK(rhs_rev.join_slab(x).ok());
+
+                FE_CHECK(known_seq_equal(lhs.known_seq_vector(), rhs.known_seq_vector()));
+                FE_CHECK(known_seq_equal(lhs.known_seq_vector(), rhs_rev.known_seq_vector()));
+
+                auto due_l = lhs.collect_due_tasks(65000LL, 64U);
+                auto due_r = rhs.collect_due_tasks(65000LL, 64U);
+                auto due_rr = rhs_rev.collect_due_tasks(65000LL, 64U);
+                FE_CHECK_EQ(due_l.size(), due_r.size());
+                FE_CHECK_EQ(due_l.size(), due_rr.size());
+                for (std::size_t i = 0U; i < due_l.size(); ++i) {
+                    FE_CHECK_EQ(due_l[i].entity_id, due_r[i].entity_id);
+                    FE_CHECK_EQ(due_l[i].seq, due_r[i].seq);
+                    FE_CHECK_EQ(due_l[i].task_id, due_r[i].task_id);
+                    FE_CHECK_EQ(due_l[i].due_bucket, due_r[i].due_bucket);
+                    FE_CHECK_EQ(due_l[i].entity_id, due_rr[i].entity_id);
+                    FE_CHECK_EQ(due_l[i].seq, due_rr[i].seq);
+                    FE_CHECK_EQ(due_l[i].task_id, due_rr[i].task_id);
+                    FE_CHECK_EQ(due_l[i].due_bucket, due_rr[i].due_bucket);
+                }
+
+                auto rev_l = lhs.collect_settleable_revokes(65000LL, 64U);
+                auto rev_r = rhs.collect_settleable_revokes(65000LL, 64U);
+                auto rev_rr = rhs_rev.collect_settleable_revokes(65000LL, 64U);
+                FE_CHECK_EQ(rev_l.size(), rev_r.size());
+                FE_CHECK_EQ(rev_l.size(), rev_rr.size());
+                for (std::size_t i = 0U; i < rev_l.size(); ++i) {
+                    FE_CHECK_EQ(rev_l[i].entity_id, rev_r[i].entity_id);
+                    FE_CHECK_EQ(rev_l[i].target_seq, rev_r[i].target_seq);
+                    FE_CHECK_EQ(rev_l[i].target_task_id, rev_r[i].target_task_id);
+                    FE_CHECK_EQ(rev_l[i].target_due_bucket, rev_r[i].target_due_bucket);
+                    FE_CHECK_EQ(rev_l[i].entity_id, rev_rr[i].entity_id);
+                    FE_CHECK_EQ(rev_l[i].target_seq, rev_rr[i].target_seq);
+                    FE_CHECK_EQ(rev_l[i].target_task_id, rev_rr[i].target_task_id);
+                    FE_CHECK_EQ(rev_l[i].target_due_bucket, rev_rr[i].target_due_bucket);
+                }
+
+                // Non-vacuous positive assertions at sealed wall-clock 65000ms (buckets 40 & 60 sealed).
+                if (w < 60U) {
+                    FE_CHECK_EQ(due_l.size() + rev_l.size(), 1U);
+                }
+                if (w >= 40U && w < 60U) {
+                    FE_CHECK_EQ(due_l.size(), 1U);
+                    FE_CHECK(rev_l.empty());
+                }
+                if (w >= 60U) {
+                    FE_CHECK(due_l.empty());
+                    FE_CHECK(rev_l.empty());
+                }
+
+                auto snap_l = lhs.export_snapshot_slab(1U, HorizonLane::Near, 99U, 5000LL);
+                auto snap_r = rhs.export_snapshot_slab(1U, HorizonLane::Near, 99U, 5000LL);
+                auto snap_rr = rhs_rev.export_snapshot_slab(1U, HorizonLane::Near, 99U, 5000LL);
+                FE_CHECK(snap_l.ok() && snap_r.ok() && snap_rr.ok());
+                FE_CHECK(encode_checked(snap_l.value) == encode_checked(snap_r.value));
+                FE_CHECK(encode_checked(snap_l.value) == encode_checked(snap_rr.value));
+            }
+        };
+
+        const std::vector<BucketId> watermarks{0U, 39U, 40U, 50U, 59U, 60U};
+
+        // Case (a): cross-bucket coalescing tasks (due=40 cv=5 vs due=60 cv=2);
+        // Pareto watermark skyline preserves exact GC homomorphism across all 6 watermarks.
+        FieldSlab a1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        a1.records.emplace_back(TaskRecord{10U, 1U, 1001U, 7U, 40U, ChannelKind::Delayed, 5U, {0x11U}});
+        FieldSlab a2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+        a2.records.emplace_back(TaskRecord{10U, 1U, 1002U, 7U, 60U, ChannelKind::Delayed, 2U, {0x22U}});
+        check_gc_homomorphism(a1, a2, watermarks);
+
+        // Case (b): cross-bucket ExplicitCancel (b=40) vs live TaskRecord (b=60)
+        FieldSlab b1 = make_base_slab(1U, HorizonLane::Near, 3U, 1002LL);
+        b1.records.emplace_back(
+            RevokeTombstoneRecord{11U, 1U, 1101U, 40U, 1050LL, RevokeReason::ExplicitCancel});
+        FieldSlab b2 = make_base_slab(2U, HorizonLane::Near, 4U, 1003LL);
+        b2.records.emplace_back(TaskRecord{11U, 1U, 1102U, 0U, 60U, ChannelKind::Delayed, 0U, {0x33U}});
+        check_gc_homomorphism(b1, b2, watermarks);
+
+        // Case (c): cross-bucket non-coalesced tasks (b=40 vs b=60)
+        FieldSlab c1 = make_base_slab(1U, HorizonLane::Near, 5U, 1004LL);
+        c1.records.emplace_back(TaskRecord{12U, 1U, 1201U, 0U, 40U, ChannelKind::Delayed, 0U, {0x44U}});
+        FieldSlab c2 = make_base_slab(2U, HorizonLane::Near, 6U, 1005LL);
+        c2.records.emplace_back(TaskRecord{12U, 1U, 1202U, 0U, 60U, ChannelKind::Delayed, 0U, {0x55U}});
+        check_gc_homomorphism(c1, c2, watermarks);
+
+        // Associativity check across 3 cross-bucket slabs (perm + superseded + live)
+        FieldSlab z1 = make_base_slab(1U, HorizonLane::Near, 11U, 1000LL);
+        z1.records.emplace_back(
+            RevokeTombstoneRecord{13U, 1U, 1301U, 40U, 1010LL, RevokeReason::ExplicitCancel});
+        FieldSlab z2 = make_base_slab(2U, HorizonLane::Near, 12U, 1001LL);
+        z2.records.emplace_back(
+            TaskRecord{13U, 1U, 1302U, 5U, 40U, ChannelKind::Delayed, 3U, {0xAAU}});
+        FieldSlab z3 = make_base_slab(3U, HorizonLane::Near, 13U, 1002LL);
+        z3.records.emplace_back(
+            TaskRecord{13U, 1U, 1303U, 5U, 60U, ChannelKind::Delayed, 1U, {0xBBU}});
+        auto lhs_assoc = join_slabs(join_slabs(z1, z2).value, z3);
+        auto rhs_assoc = join_slabs(z1, join_slabs(z2, z3).value);
+        FE_CHECK(lhs_assoc.ok() && rhs_assoc.ok());
+        FE_CHECK(encode_checked(lhs_assoc.value) == encode_checked(rhs_assoc.value));
+
+        // Local admission guard: reject different due_bucket for same local (entity_id, seq)
+        StateField local_sf;
+        FE_CHECK(local_sf.submit_task(TaskRecord{20U, 1U, 2001U, 0U, 40U, ChannelKind::Delayed, 0U, {}},
+                                      1000LL)
+                     .ok());
+        FE_CHECK_EQ(
+            local_sf.submit_task(TaskRecord{20U, 1U, 2002U, 0U, 60U, ChannelKind::Delayed, 0U, {}}, 1001LL)
+                .code,
+            StatusCode::InvalidArgument);
+        FE_CHECK_EQ(
+            local_sf.submit_revoke(
+                RevokeTombstoneRecord{20U, 1U, 2001U, 60U, 1002LL, RevokeReason::ExplicitCancel})
+                .code,
+            StatusCode::InvalidArgument);
+        // Same-bucket local revoke succeeds
+        FE_CHECK(local_sf.submit_revoke(
+                             RevokeTombstoneRecord{20U, 1U, 2001U, 40U, 1003LL, RevokeReason::ExplicitCancel})
+                     .ok());
+        // Single-switch negative control: different seq in bucket 60 succeeds
+        FE_CHECK(local_sf.submit_task(TaskRecord{20U, 2U, 2003U, 0U, 60U, ChannelKind::Delayed, 0U, {}},
+                                      1004LL)
+                     .ok());
+
+        // Settlement suppression & multi-bucket cleanup:
+        // Replicated (due=60, cv=1) superseded + (due=40, cv=2) live on (10, 1)
+        StateField settle_sf;
+        FE_CHECK(settle_sf.join_slab(a1).ok());
+        FE_CHECK(settle_sf.join_slab(a2).ok());
+        FE_CHECK_EQ(settle_sf.unsettled_tasks().size(), 2U);
+        FE_CHECK(settle_sf.unsettled_revokes().empty());
+        // Live task suppresses superseded revoke collection
+        FE_CHECK(settle_sf.collect_settleable_revokes(60250LL, 10U).empty());
+        FE_CHECK(settle_sf.can_settle_execution(10U, 1U));
+        FE_CHECK(!settle_sf.can_settle_revocation(10U, 1U));
+        const auto due = settle_sf.collect_due_tasks(40250LL, 10U);
+        FE_CHECK_EQ(due.size(), 1U);
+        FE_CHECK_EQ(due[0].task_id, 1001U);
+        // Settling (10, 1) cleans BOTH buckets (40 and 60)
+        FE_CHECK(settle_sf.record_settlement(10U, 1U, 40250LL).ok());
+        FE_CHECK(settle_sf.unsettled_tasks().empty());
+        FE_CHECK(settle_sf.unsettled_revokes().empty());
+
+        // Cross-bucket ExplicitCancel (b=40) vs live Task (b=60) on (11, 1):
+        // permanent revoke blocks execution and settles once b=40 seals, cleaning both buckets.
+        StateField perm_sf;
+        FE_CHECK(perm_sf.join_slab(b1).ok());
+        FE_CHECK(perm_sf.join_slab(b2).ok());
+        FE_CHECK(!perm_sf.can_settle_execution(11U, 1U));
+        FE_CHECK(perm_sf.can_settle_revocation(11U, 1U));
+        FE_CHECK(perm_sf.collect_due_tasks(70000LL, 10U).empty());
+        FE_CHECK(perm_sf.collect_settleable_revokes(40249LL, 10U).empty());
+        const auto perm_ready = perm_sf.collect_settleable_revokes(40250LL, 10U);
+        FE_CHECK_EQ(perm_ready.size(), 1U);
+        FE_CHECK_EQ(perm_ready[0].reason, RevokeReason::ExplicitCancel);
+        FE_CHECK(perm_sf.record_settlement(11U, 1U, 40250LL).ok());
+        FE_CHECK(perm_sf.unsettled_tasks().empty());
+        FE_CHECK(perm_sf.unsettled_revokes().empty());
+    }
+
+    // 10.3 (Fix T3 & N3): Monotone local_write_seal_bucket_ separating local admission from peer replication
+    {
+        StateField sf;  // bucket_width_ms=1000, clock_skew_seal_ms=250
+        FE_CHECK_EQ(sf.local_write_seal_bucket(), 0U);
+        FE_CHECK(!sf.is_bucket_sealed(10U, 10249LL));
+        FE_CHECK(sf.is_bucket_sealed(10U, 10250LL));
+        FE_CHECK_EQ(sf.sealed_bucket_for_utc_ms(10249LL), 9U);
+        FE_CHECK_EQ(sf.sealed_bucket_for_utc_ms(10250LL), 10U);
+
+        // At now=10249: bucket 9 is sealed (rejected), bucket 10 is still open (accepted)
+        FE_CHECK_EQ(
+            sf.submit_task(TaskRecord{1U, 1U, 101U, 0U, 9U, ChannelKind::Delayed, 0U, {}}, 10249LL).code,
+            StatusCode::BucketAlreadySealed);
+        FE_CHECK_EQ(sf.local_write_seal_bucket(), 9U);
+        FE_CHECK(
+            sf.submit_task(TaskRecord{1U, 1U, 101U, 0U, 10U, ChannelKind::Delayed, 0U, {}}, 10249LL).ok());
+
+        // At now=10250: bucket 10 seals -> submit to bucket 10 rejected, seal advances to 10
+        FE_CHECK_EQ(
+            sf.submit_task(TaskRecord{2U, 1U, 201U, 0U, 10U, ChannelKind::Delayed, 0U, {}}, 10250LL).code,
+            StatusCode::BucketAlreadySealed);
+        FE_CHECK_EQ(sf.local_write_seal_bucket(), 10U);
+
+        // Single-switch negative control (clock rollback): even at now=5000, bucket 10 stays sealed
+        FE_CHECK_EQ(
+            sf.submit_task(TaskRecord{2U, 1U, 201U, 0U, 10U, ChannelKind::Delayed, 0U, {}}, 5000LL).code,
+            StatusCode::BucketAlreadySealed);
+        FE_CHECK(
+            sf.submit_task(TaskRecord{2U, 1U, 201U, 0U, 11U, ChannelKind::Delayed, 0U, {}}, 5000LL).ok());
+
+        // GC watermark precedence: bucket <= confirmed_gc_watermark returns BelowGcWatermark
+        sf.set_confirmed_gc_watermark(8U);
+        FE_CHECK_EQ(
+            sf.submit_task(TaskRecord{3U, 1U, 301U, 0U, 8U, ChannelKind::Delayed, 0U, {}}, 10250LL).code,
+            StatusCode::BelowGcWatermark);
+
+        // Peer replication MUST still absorb buckets in (confirmed_gc_watermark, local_write_seal_bucket]
+        FieldSlab peer_slab = make_base_slab(2U, HorizonLane::Near, 1U, 10260LL);
+        peer_slab.records.emplace_back(
+            TaskRecord{4U, 1U, 401U, 0U, 9U, ChannelKind::Delayed, 0U, {0x77U}});
+        FE_CHECK(sf.join_slab(peer_slab).ok());
+        bool found_peer_b9 = false;
+        for (const auto& t : sf.unsettled_tasks()) {
+            if (t.entity_id == 4U && t.seq == 1U && t.due_bucket == 9U) {
+                found_peer_b9 = true;
+            }
+        }
+        FE_CHECK(found_peer_b9);
+
+        // SyncCoordinator::build_local_unsettled_bound_report advances local_write_seal_bucket_
+        std::array<uint8_t, 32U> key{};
+        key.fill(0x3CU);
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 77U;
+        cfg.shared_hmac_key = key;
+        SyncCoordinator coord(cfg, /*start_as_observer=*/false);
+        FE_CHECK(coord.restore_recovered_state(sf, 8U).ok());
+        const auto rep_res = coord.build_local_unsettled_bound_report(sf, 15250LL, 3U);
+        FE_CHECK(rep_res.ok());
+        const auto& rep = rep_res.value;
+        FE_CHECK_EQ(rep.peer_boot_id, 77U);
+        FE_CHECK_EQ(rep.report_seq, 3U);
+        FE_CHECK_EQ(rep.peer_sealed_bucket, 15U);
+        FE_CHECK(rep.min_unsettled_bucket.has_value());
+        FE_CHECK_EQ(*rep.min_unsettled_bucket, 9U);
+        FE_CHECK_EQ(sf.local_write_seal_bucket(), 15U);
+        FE_CHECK_EQ(
+            sf.submit_task(TaskRecord{5U, 1U, 501U, 0U, 15U, ChannelKind::Delayed, 0U, {}}, 1000LL).code,
+            StatusCode::BucketAlreadySealed);
+        FE_CHECK(
+            sf.submit_task(TaskRecord{5U, 1U, 501U, 0U, 16U, ChannelKind::Delayed, 0U, {}}, 1000LL).ok());
+    }
+
+    // 10.4 (Fix A6): Dual maturity gating for ExplicitCancel vs SupersededByCoalesce + Sink maturity check
+    {
+        StateField sf;
+        // ExplicitCancel on bucket 10 (seal_ms = 10250)
+        FE_CHECK(sf.submit_task(TaskRecord{1U, 1U, 101U, 0U, 10U, ChannelKind::Delayed, 0U, {}}, 1000LL).ok());
+        FE_CHECK(sf.submit_revoke(
+                       RevokeTombstoneRecord{1U, 1U, 101U, 10U, 1500LL, RevokeReason::ExplicitCancel})
+                     .ok());
+        FE_CHECK(sf.collect_settleable_revokes(2000LL, 10U).empty());
+        FE_CHECK(sf.collect_settleable_revokes(10249LL, 10U).empty());
+        const auto mature_cancel = sf.collect_settleable_revokes(10250LL, 10U);
+        FE_CHECK_EQ(mature_cancel.size(), 1U);
+        FE_CHECK_EQ(mature_cancel[0].entity_id, 1U);
+        FE_CHECK_EQ(mature_cancel[0].reason, RevokeReason::ExplicitCancel);
+        FE_CHECK(sf.record_settlement(1U, 1U, 10250LL).ok());
+
+        // Unspecified permanent revoke on bucket 10 also gated by seal
+        FE_CHECK(sf.submit_revoke(
+                       RevokeTombstoneRecord{2U, 1U, 201U, 10U, 1500LL, RevokeReason::Unspecified})
+                     .ok());
+        FE_CHECK(sf.collect_settleable_revokes(10249LL, 10U).empty());
+        FE_CHECK_EQ(sf.collect_settleable_revokes(10250LL, 10U).size(), 1U);
+        FE_CHECK(sf.record_settlement(2U, 1U, 10250LL).ok());
+
+        // SupersededByCoalesce with valid CoalesceWatermark witness settles IMMEDIATELY pre-seal
+        StateField sf_coal;
+        FE_CHECK(sf_coal.submit_task(TaskRecord{3U, 1U, 301U, 77U, 10U, ChannelKind::Delayed, 1U, {}}, 1000LL)
+                     .ok());
+        FE_CHECK(sf_coal.submit_task(TaskRecord{3U, 2U, 302U, 77U, 20U, ChannelKind::Delayed, 2U, {}}, 1100LL)
+                     .ok());
+        const auto early_sup = sf_coal.collect_settleable_revokes(2000LL, 10U);
+        FE_CHECK_EQ(early_sup.size(), 1U);
+        FE_CHECK_EQ(early_sup[0].entity_id, 3U);
+        FE_CHECK_EQ(early_sup[0].target_seq, 1U);
+        FE_CHECK_EQ(early_sup[0].reason, RevokeReason::SupersededByCoalesce);
+
+        // Single-switch negative control (A6): SupersededByCoalesce WITHOUT watermark witness
+        // MUST wait until bucket 10 seals.
+        StateField sf_unwitnessed;
+        FieldSlab raw_sup = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        raw_sup.records.emplace_back(
+            RevokeTombstoneRecord{4U, 1U, 401U, 10U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 88U});
+        FE_CHECK(sf_unwitnessed.join_slab(raw_sup).ok());
+        FE_CHECK(sf_unwitnessed.collect_settleable_revokes(2000LL, 10U).empty());
+        FE_CHECK(sf_unwitnessed.collect_settleable_revokes(10249LL, 10U).empty());
+        FE_CHECK_EQ(sf_unwitnessed.collect_settleable_revokes(10250LL, 10U).size(), 1U);
+
+        // InMemoryLinearizableSink dual maturity enforcement
+        InMemoryLinearizableSink sink(InMemoryLinearizableSinkConfig{1000LL, 250LL});
+        const SlotGen sg1 = make_slot_gen(0U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, sg1, 1U).status.ok());
+        const EpochGen g1 = make_epoch_gen(1U, 1U);
+        const EpochGen g2 = next_ballot_above(g1, 2U);
+        SinkFenceToken f_b10_g1{1U, g1, 10U, 0U, sg1};
+        SinkFenceToken f_b10_g2{2U, g2, 10U, 0U, sg1};
+
+        // Pre-seal try_execute rejected with BucketNotMature, no outcome recorded, fence bumped
+        TaskRecord t_b10{10U, 1U, 1001U, 0U, 10U, ChannelKind::Delayed, 0U, {}};
+        FE_CHECK_EQ(sink.try_execute(t_b10, f_b10_g1, 10249LL).status.code,
+                    StatusCode::BucketNotMature);
+        FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Pending);
+        FE_CHECK_EQ(sink.query_bucket_gen(10U).value, g1);
+
+        // Pre-seal ExplicitCancel rejected with BucketNotMature (and bumps bucket fence to g2!)
+        RevokeTombstoneRecord rv_b10{10U, 1U, 1001U, 10U, 2000LL, RevokeReason::ExplicitCancel};
+        FE_CHECK_EQ(sink.try_revoke(rv_b10, f_b10_g2, 2000LL).status.code,
+                    StatusCode::BucketNotMature);
+        FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Pending);
+        FE_CHECK_EQ(sink.query_bucket_gen(10U).value, g2);
+
+        // Pre-seal Unspecified also rejected with BucketNotMature
+        RevokeTombstoneRecord rv_unspec{10U, 1U, 1001U, 10U, 2000LL, RevokeReason::Unspecified};
+        FE_CHECK_EQ(sink.try_revoke(rv_unspec, f_b10_g2, 10249LL).status.code,
+                    StatusCode::BucketNotMature);
+        FE_CHECK_EQ(sink.query_outcome(10U, 1U), TerminalOutcome::Pending);
+
+        // Once mature (now=10250), ExplicitCancel succeeds cleanly
+        auto rev_ok = sink.try_revoke(rv_b10, f_b10_g2, 10250LL);
+        FE_CHECK(rev_ok.status.ok());
+        FE_CHECK_EQ(rev_ok.terminal_outcome, TerminalOutcome::Revoked);
+
+        // SupersededByCoalesce on immature bucket 20 succeeds IMMEDIATELY at now=2000
+        SinkFenceToken f_b20{1U, g1, 20U, 0U, 0U};
+        RevokeTombstoneRecord rv_sup{11U, 1U, 1101U, 20U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 77U};
+        auto sup_ok = sink.try_revoke(rv_sup, f_b20, 2000LL);
+        FE_CHECK(sup_ok.status.ok());
+        FE_CHECK_EQ(sup_ok.terminal_outcome, TerminalOutcome::Revoked);
+        FE_CHECK_EQ(sink.query_outcome(11U, 1U), TerminalOutcome::Revoked);
+    }
+
+    // 10.5 (Stage 2.1 R2): Enum stability + all 8 review counterexamples (positive + negative controls)
+    {
+        // Item 0: StatusCode enum numeric stability — new codes appended AFTER NotImplemented
+        FE_CHECK_EQ(static_cast<uint8_t>(StatusCode::Ok), 0U);
+        FE_CHECK_EQ(static_cast<uint8_t>(StatusCode::IoError), 18U);
+        FE_CHECK_EQ(static_cast<uint8_t>(StatusCode::NotImplemented), 19U);
+        FE_CHECK_EQ(static_cast<uint8_t>(StatusCode::BucketAlreadySealed), 20U);
+        FE_CHECK_EQ(static_cast<uint8_t>(StatusCode::BucketNotMature), 21U);
+
+        // P1 #1: Full state homomorphism under GC projection (known_max_seq counterexample)
+        // Same entity & hot-key with (seq=1, cv=5, due=40) and (seq=2, cv=2, due=40) under W=50:
+        // P_W(X join Y) and P_W(X) join P_W(Y) must yield identical known_seq_vector and snapshots.
+        {
+            FieldSlab x = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            x.records.emplace_back(TaskRecord{10U, 1U, 101U, 5U, 40U, ChannelKind::Delayed, 5U, {0x01U}});
+            FieldSlab y = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+            y.records.emplace_back(TaskRecord{10U, 2U, 102U, 5U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+
+            auto xy = join_slabs(x, y);
+            FE_CHECK(xy.ok());
+
+            for (const BucketId w : std::vector<BucketId>{0U, 39U, 40U, 50U, 60U}) {
+                StateField sf_pre;
+                sf_pre.set_confirmed_gc_watermark(w);
+                FE_CHECK(sf_pre.join_slab(xy.value).ok());
+
+                StateField sf_inc;
+                sf_inc.set_confirmed_gc_watermark(w);
+                FE_CHECK(sf_inc.join_slab(x).ok());
+                FE_CHECK(sf_inc.join_slab(y).ok());
+
+                StateField sf_rev;
+                sf_rev.set_confirmed_gc_watermark(w);
+                FE_CHECK(sf_rev.join_slab(y).ok());
+                FE_CHECK(sf_rev.join_slab(x).ok());
+
+                FE_CHECK(known_seq_equal(sf_pre.known_seq_vector(), sf_inc.known_seq_vector()));
+                FE_CHECK(known_seq_equal(sf_pre.known_seq_vector(), sf_rev.known_seq_vector()));
+                auto sp = sf_pre.export_snapshot_slab(1U, HorizonLane::Near, 10U, 5000LL);
+                auto si = sf_inc.export_snapshot_slab(1U, HorizonLane::Near, 10U, 5000LL);
+                auto sr = sf_rev.export_snapshot_slab(1U, HorizonLane::Near, 10U, 5000LL);
+                FE_CHECK(sp.ok() && si.ok() && sr.ok());
+                FE_CHECK(encode_checked(sp.value) == encode_checked(si.value));
+                FE_CHECK(encode_checked(sp.value) == encode_checked(sr.value));
+            }
+
+            // Cross-bucket variant: (seq=1, cv=5, due=40) + (seq=2, cv=2, due=60) under W=50
+            FieldSlab y60 = make_base_slab(2U, HorizonLane::Near, 3U, 1002LL);
+            y60.records.emplace_back(TaskRecord{10U, 2U, 103U, 5U, 60U, ChannelKind::Delayed, 2U, {0x03U}});
+            auto xy60 = join_slabs(x, y60);
+            FE_CHECK(xy60.ok());
+            StateField sf_pre60;
+            sf_pre60.set_confirmed_gc_watermark(50U);
+            FE_CHECK(sf_pre60.join_slab(xy60.value).ok());
+            StateField sf_inc60;
+            sf_inc60.set_confirmed_gc_watermark(50U);
+            FE_CHECK(sf_inc60.join_slab(x).ok());
+            FE_CHECK(sf_inc60.join_slab(y60).ok());
+            FE_CHECK(known_seq_equal(sf_pre60.known_seq_vector(), sf_inc60.known_seq_vector()));
+            FE_CHECK_EQ(sf_pre60.known_seq_vector().size(), 1U);
+            FE_CHECK_EQ(sf_pre60.known_seq_vector()[0].known_seq, 2U);
+
+            // Negative control: pruned coalescing task (due=40 <= W=50) must NOT resurrect retired entity
+            // in known_seq_, whereas active known_seq_ survives enforce_gc_watermark + snapshot round-trip.
+            StateField sf_retire;
+            FE_CHECK(sf_retire.submit_task(TaskRecord{19U, 1U, 191U, 5U, 40U, ChannelKind::Delayed, 1U, {}}, 1000LL).ok());
+            FE_CHECK(sf_retire.record_settlement(19U, 1U, 40250LL).ok());
+            FE_CHECK(sf_retire.close_entity(19U, 40250LL).ok());
+            FE_CHECK(sf_retire.prune_settled_buckets(50U, 40250LL + 3600001LL) > 0U);
+            FE_CHECK(sf_retire.known_seq_vector().empty());
+            FieldSlab stale_coal = make_base_slab(1U, HorizonLane::Near, 4U, 40300LL);
+            stale_coal.records.emplace_back(TaskRecord{19U, 1U, 191U, 5U, 40U, ChannelKind::Delayed, 1U, {}});
+            FE_CHECK(sf_retire.join_slab(stale_coal).ok());
+            FE_CHECK(sf_retire.known_seq_vector().empty());
+
+            // Pure horizon annihilation: pruned task (due=40 <= W=50) leaves zero leaked known_seq_,
+            // while an explicit unassigned carrier lease survives enforce_gc_watermark + snapshot round-trip.
+            StateField sf_active;
+            FE_CHECK(sf_active.submit_task(TaskRecord{29U, 1U, 291U, 5U, 40U, ChannelKind::Delayed, 1U, {}}, 1000LL).ok());
+            sf_active.enforce_gc_watermark(50U);
+            FE_CHECK(sf_active.known_seq_vector().empty());
+            FieldSlab carrier_slab = make_base_slab(1U, HorizonLane::Near, 5U, 50000LL);
+            carrier_slab.records.emplace_back(OwnershipLeaseRecord{0ULL, kInvalidNodeId, 0ULL, {{29U, 1U}}});
+            FE_CHECK(sf_active.join_slab(carrier_slab).ok());
+            sf_active.enforce_gc_watermark(50U);
+            FE_CHECK_EQ(sf_active.known_seq_vector().size(), 1U);
+            FE_CHECK_EQ(sf_active.known_seq_vector()[0].known_seq, 1U);
+            auto active_snap = sf_active.export_snapshot_slab(1U, HorizonLane::Near, 6U, 50001LL);
+            FE_CHECK(active_snap.ok());
+            StateField sf_reloaded;
+            sf_reloaded.set_confirmed_gc_watermark(50U);
+            FE_CHECK(sf_reloaded.join_slab(active_snap.value).ok());
+            FE_CHECK(known_seq_equal(sf_reloaded.known_seq_vector(), sf_active.known_seq_vector()));
+        }
+
+        // P1 #2: Cross-bucket same (entity_id, seq) non-coalescing winner selection (never execute losing version)
+        {
+            StateField sf;
+            FieldSlab s_old = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s_old.records.emplace_back(TaskRecord{30U, 1U, 3001U, 0U, 40U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s_new = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+            s_new.records.emplace_back(TaskRecord{30U, 1U, 3002U, 0U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf.join_slab(s_old).ok());
+            FE_CHECK(sf.join_slab(s_new).ok());
+            FE_CHECK_EQ(sf.unsettled_tasks().size(), 2U);
+            FE_CHECK(sf.can_settle_execution(30U, 1U));
+            // At now=40250 bucket 40 is sealed, but winner is bucket 60 (cv=2 > cv=1) -> MUST NOT execute bucket 40
+            FE_CHECK(sf.collect_due_tasks(40250LL, 10U).empty());
+            // At now=60250 bucket 60 seals -> emits ONLY the winning cv=2 task
+            const auto due = sf.collect_due_tasks(60250LL, 10U);
+            FE_CHECK_EQ(due.size(), 1U);
+            FE_CHECK_EQ(due[0].task_id, 3002U);
+            FE_CHECK_EQ(due[0].due_bucket, 60U);
+            FE_CHECK_EQ(due[0].coalesce_version, 2U);
+
+            // Single-switch negative control: flip coalesce_version so bucket 40 has cv=3 > bucket 60 cv=2
+            StateField sf_neg;
+            FieldSlab s_b40_win = make_base_slab(1U, HorizonLane::Near, 3U, 1002LL);
+            s_b40_win.records.emplace_back(TaskRecord{30U, 1U, 3003U, 0U, 40U, ChannelKind::Delayed, 3U, {0x03U}});
+            FE_CHECK(sf_neg.join_slab(s_new).ok());
+            FE_CHECK(sf_neg.join_slab(s_b40_win).ok());
+            const auto due_neg = sf_neg.collect_due_tasks(40250LL, 10U);
+            FE_CHECK_EQ(due_neg.size(), 1U);
+            FE_CHECK_EQ(due_neg[0].task_id, 3003U);
+            FE_CHECK_EQ(due_neg[0].due_bucket, 40U);
+        }
+
+        // P1 #3: Per-bucket snapshot must NEVER false-revoke a same-seq coalescing upgrade
+        {
+            StateField sf_full;
+            FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s1.records.emplace_back(TaskRecord{31U, 1U, 3101U, 9U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+            s2.records.emplace_back(TaskRecord{31U, 1U, 3102U, 9U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf_full.join_slab(s1).ok());
+            FE_CHECK(sf_full.join_slab(s2).ok());
+
+            // Export bucket-60-only snapshot (contains SupersededByCoalesce(seq=1,cv=1) + WM(max_cv=2,max_seq=1))
+            auto b60_snap = sf_full.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_snap.ok());
+            StateField sf_b60_only;
+            FE_CHECK(sf_b60_only.join_slab(b60_snap.value).ok());
+            FE_CHECK(!sf_b60_only.can_settle_revocation(31U, 1U));
+            FE_CHECK(sf_b60_only.collect_settleable_revokes(2000LL, 10U).empty());
+            FE_CHECK(sf_b60_only.collect_settleable_revokes(60250LL, 10U).empty());
+
+            // Single-switch negative control: cross-seq supersede (seq=2, cv=2 -> WM max_seq=2 != 1)
+            // MUST still settle seq=1 as revoked immediately pre-seal even in a bucket-60-only snapshot.
+            StateField sf_xseq;
+            FieldSlab s2_seq2 = make_base_slab(2U, HorizonLane::Near, 3U, 1002LL);
+            s2_seq2.records.emplace_back(TaskRecord{31U, 2U, 3103U, 9U, 40U, ChannelKind::Delayed, 2U, {0x03U}});
+            FE_CHECK(sf_xseq.join_slab(s1).ok());
+            FE_CHECK(sf_xseq.join_slab(s2_seq2).ok());
+            auto b60_xseq = sf_xseq.export_snapshot_slab(1U, HorizonLane::Near, 11U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_xseq.ok());
+            StateField sf_b60_xseq;
+            FE_CHECK(sf_b60_xseq.join_slab(b60_xseq.value).ok());
+            FE_CHECK(sf_b60_xseq.can_settle_revocation(31U, 1U));
+            const auto ready_xseq = sf_b60_xseq.collect_settleable_revokes(2000LL, 10U);
+            FE_CHECK_EQ(ready_xseq.size(), 1U);
+            FE_CHECK_EQ(ready_xseq[0].target_seq, 1U);
+            FE_CHECK_EQ(ready_xseq[0].reason, RevokeReason::SupersededByCoalesce);
+        }
+
+        // P1 #4: Explicit cancel of current live task MUST succeed after cross-bucket coalescing upgrade
+        {
+            StateField sf;
+            FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s1.records.emplace_back(TaskRecord{32U, 1U, 3201U, 9U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+            s2.records.emplace_back(TaskRecord{32U, 1U, 3202U, 9U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf.join_slab(s1).ok());
+            FE_CHECK(sf.join_slab(s2).ok());
+
+            // Negative control: wrong bucket (60, where live task is in 40) MUST still be rejected
+            FE_CHECK_EQ(
+                sf.submit_revoke(RevokeTombstoneRecord{32U, 1U, 3201U, 60U, 1500LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+
+            // Positive: explicit cancel targeting live bucket 40 MUST succeed despite SupersededByCoalesce in bucket 60
+            FE_CHECK(
+                sf.submit_revoke(RevokeTombstoneRecord{32U, 1U, 3202U, 40U, 1500LL, RevokeReason::ExplicitCancel})
+                    .ok());
+            FE_CHECK(!sf.can_settle_execution(32U, 1U));
+            FE_CHECK(sf.can_settle_revocation(32U, 1U));
+            FE_CHECK(sf.collect_due_tasks(70000LL, 10U).empty());
+            const auto perm_ready = sf.collect_settleable_revokes(40250LL, 10U);
+            FE_CHECK_EQ(perm_ready.size(), 1U);
+            FE_CHECK_EQ(perm_ready[0].reason, RevokeReason::ExplicitCancel);
+            FE_CHECK_EQ(perm_ready[0].target_due_bucket, 40U);
+
+            // Negative control: another permanent revoke in bucket 60 MUST still conflict with bucket-40 ExplicitCancel
+            FE_CHECK_EQ(
+                sf.submit_revoke(RevokeTombstoneRecord{32U, 1U, 3201U, 60U, 1600LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+        }
+
+        // P1 #5: Reject brand-new standalone revoke into already-sealed bucket while permitting cancel of tracked task
+        {
+            StateField sf;
+            // Admit live task in bucket 10 while open (now=1000)
+            FE_CHECK(sf.submit_task(TaskRecord{34U, 1U, 3401U, 0U, 10U, ChannelKind::Delayed, 0U, {}}, 1000LL).ok());
+            // Advance local_write_seal_bucket_ to 15 via wall clock
+            sf.advance_local_write_seal_bucket(15U);
+
+            // Brand-new standalone revoke for untracked (33, 1, b=12) MUST be rejected with BucketAlreadySealed
+            FE_CHECK_EQ(
+                sf.submit_revoke(RevokeTombstoneRecord{33U, 1U, 3301U, 12U, 1000LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::BucketAlreadySealed);
+            FE_CHECK_EQ(
+                sf.submit_revoke(RevokeTombstoneRecord{33U, 1U, 3301U, 15U, 1000LL, RevokeReason::ExplicitCancel},
+                                 15250LL)
+                    .code,
+                StatusCode::BucketAlreadySealed);
+            // Unsealed bucket 16 standalone revoke succeeds
+            FE_CHECK(
+                sf.submit_revoke(RevokeTombstoneRecord{33U, 1U, 3301U, 16U, 1000LL, RevokeReason::ExplicitCancel},
+                                 15250LL)
+                    .ok());
+            // Single-switch negative control: canceling ALREADY-TRACKED live task in bucket 10 after bucket 10
+            // sealed MUST succeed (does not lower min_unsettled_bucket_ below 10).
+            FE_CHECK(sf.min_unsettled_bucket().has_value());
+            FE_CHECK_EQ(*sf.min_unsettled_bucket(), 10U);
+            FE_CHECK(
+                sf.submit_revoke(RevokeTombstoneRecord{34U, 1U, 3401U, 10U, 15250LL, RevokeReason::ExplicitCancel},
+                                 15250LL)
+                    .ok());
+            FE_CHECK_EQ(*sf.min_unsettled_bucket(), 10U);
+        }
+
+        // P1 #6: ColdStartObserver MUST NOT emit GC-advancing bound reports or mutate local_write_seal_bucket_
+        {
+            StateField sf;
+            PermitField pf(PermitFieldConfig{1U, 8U, 5000LL, {1U, 2U}});
+            std::array<uint8_t, 32U> key{};
+            key.fill(0x5AU);
+            SyncProtocolConfig cfg{};
+            cfg.local_node_id = 1U;
+            cfg.local_boot_id = 99U;
+            cfg.shared_hmac_key = key;
+            cfg.cluster_members = {1U, 2U};
+
+            SyncCoordinator obs(cfg, /*start_as_observer=*/true);
+            FE_CHECK(!obs.can_participate_in_writes());
+            const auto cold_res = obs.build_local_unsettled_bound_report(sf, 20250LL, 1U);
+            FE_CHECK_EQ(cold_res.status.code, StatusCode::ObserverColdStart);
+            FE_CHECK_EQ(sf.local_write_seal_bucket(), 0U);
+
+            // Single-switch negative control: after completing observer bootstrap, report succeeds and seals bucket 20
+            ObserverBootstrapSnapshot snap{};
+            snap.verified_from_cluster_and_sink = true;
+            snap.observed_gc_watermark = 0U;
+            snap.permit_flux_ledger = pf.snapshot_flux_records();
+            FE_CHECK(obs.complete_observer_bootstrap(snap, sf, pf).ok());
+            FE_CHECK(obs.can_participate_in_writes());
+            const auto active_res = obs.build_local_unsettled_bound_report(sf, 20250LL, 1U);
+            FE_CHECK(active_res.ok());
+            FE_CHECK_EQ(active_res.value.peer_sealed_bucket, 20U);
+            FE_CHECK_EQ(sf.local_write_seal_bucket(), 20U);
+        }
+
+        // P1 #7: Multi-bucket same (entity_id, seq) disk recovery MUST NOT raise false predecessor-gap error
+        {
+            std::array<uint8_t, 32U> key{};
+            key.fill(0x6BU);
+            SyncProtocolConfig cfg{};
+            cfg.local_node_id = 1U;
+            cfg.local_boot_id = 101U;
+            cfg.shared_hmac_key = key;
+            cfg.cluster_members = {1U, 2U};
+
+            // Positive: (40, 1) in b=60, (40, 2) has pruned record in b=40 AND surviving record in b=60,
+            // plus (40, 3) in b=60; restoring with sink_confirmed_gc_watermark=50 MUST succeed.
+            FieldSlab multi_slab = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            multi_slab.records.emplace_back(
+                TaskRecord{40U, 1U, 4000U, 0U, 60U, ChannelKind::Delayed, 0U, {0x01U}});
+            multi_slab.records.emplace_back(
+                RevokeTombstoneRecord{40U, 2U, 4001U, 40U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 7U});
+            multi_slab.records.emplace_back(
+                TaskRecord{40U, 2U, 4002U, 7U, 60U, ChannelKind::Delayed, 2U, {0xAAU}});
+            multi_slab.records.emplace_back(
+                TaskRecord{40U, 3U, 4003U, 0U, 60U, ChannelKind::Delayed, 0U, {0xBBU}});
+
+            StateField sf_ok;
+            FE_CHECK(sf_ok.join_slab(multi_slab).ok());
+            SyncCoordinator coord_ok(cfg, /*start_as_observer=*/false);
+            FE_CHECK(coord_ok.restore_recovered_state(sf_ok, 50U).ok());
+            FE_CHECK_EQ(sf_ok.unsettled_tasks().size(), 3U);
+
+            // Single-switch negative control: removing (40, 2) from b=60 leaves a real pruned interior
+            // predecessor gap (seq=1 and seq=3 survive in b=60, seq=2 only in pruned b=40) -> MUST
+            // reject with ObserverColdStart.
+            FieldSlab gap_slab = make_base_slab(1U, HorizonLane::Near, 2U, 1000LL);
+            gap_slab.records.emplace_back(
+                TaskRecord{40U, 1U, 4000U, 0U, 60U, ChannelKind::Delayed, 0U, {0x01U}});
+            gap_slab.records.emplace_back(
+                TaskRecord{40U, 2U, 4001U, 0U, 40U, ChannelKind::Delayed, 0U, {0x02U}});
+            gap_slab.records.emplace_back(
+                TaskRecord{40U, 3U, 4003U, 0U, 60U, ChannelKind::Delayed, 0U, {0xBBU}});
+
+            StateField sf_gap;
+            FE_CHECK(sf_gap.join_slab(gap_slab).ok());
+            SyncCoordinator coord_gap(cfg, /*start_as_observer=*/false);
+            FE_CHECK_EQ(coord_gap.restore_recovered_state(sf_gap, 50U).code,
+                        StatusCode::ObserverColdStart);
+        }
+    }
+
+    // 10.6 Stage 2.1 R3 combination counterexamples (positive + single-switch negative controls)
+    {
+        // R3 P1 #1: Full snapshot exported BEFORE GC=50 and replayed under GC=50 MUST obey exact
+        // pure horizon annihilation (no side-table known_seq leak; byte-identical to post-GC prune).
+        {
+            StateField sf_before;
+            FE_CHECK(sf_before.submit_task(
+                                  TaskRecord{51U, 1U, 5101U, 7U, 40U, ChannelKind::Delayed, 1U, {0x11U}},
+                                  1000LL)
+                         .ok());
+            auto pre_gc_snap = sf_before.export_snapshot_slab(1U, HorizonLane::Near, 1U, 2000LL);
+            FE_CHECK(pre_gc_snap.ok());
+
+            StateField sf_replay_under_gc;
+            sf_replay_under_gc.set_confirmed_gc_watermark(50U);
+            FE_CHECK(sf_replay_under_gc.join_slab(pre_gc_snap.value).ok());
+
+            StateField sf_pruned_first = sf_before;
+            sf_pruned_first.enforce_gc_watermark(50U);
+
+            FE_CHECK(sf_replay_under_gc.known_seq_vector().empty());
+            FE_CHECK(known_seq_equal(sf_replay_under_gc.known_seq_vector(),
+                                     sf_pruned_first.known_seq_vector()));
+
+            auto snap_replay =
+                sf_replay_under_gc.export_snapshot_slab(1U, HorizonLane::Near, 2U, 3000LL);
+            auto snap_pruned =
+                sf_pruned_first.export_snapshot_slab(1U, HorizonLane::Near, 2U, 3000LL);
+            FE_CHECK(snap_replay.ok() && snap_pruned.ok());
+            FE_CHECK(encode_checked(snap_replay.value) == encode_checked(snap_pruned.value));
+
+            // Single-switch negative control: after settlement + close + retirement, snapshot does
+            // not resurrect retired entity 51 in known_seq_vector.
+            StateFieldConfig retire_cfg{};
+            retire_cfg.entity_cursor_retire_ttl_ms = 1000LL;
+            StateField sf_retire(retire_cfg);
+            FE_CHECK(sf_retire.submit_task(
+                                  TaskRecord{51U, 1U, 5101U, 7U, 40U, ChannelKind::Delayed, 1U, {0x11U}},
+                                  1000LL)
+                         .ok());
+            FE_CHECK(sf_retire.record_settlement(51U, 1U, 45000LL).ok());
+            FE_CHECK(sf_retire.close_entity(51U, 45000LL).ok());
+            FE_CHECK(sf_retire.prune_settled_buckets(50U, 47000LL) > 0U);
+            auto retired_snap = sf_retire.export_snapshot_slab(1U, HorizonLane::Near, 3U, 47000LL);
+            FE_CHECK(retired_snap.ok());
+            StateField sf_after_retire;
+            sf_after_retire.set_confirmed_gc_watermark(50U);
+            FE_CHECK(sf_after_retire.join_slab(retired_snap.value).ok());
+            FE_CHECK(sf_after_retire.known_seq_vector().empty());
+        }
+
+        // R3 P1 #2: Cross-coalescing-key partial snapshot MUST NOT execute or revoke losing version
+        {
+            StateField sf_full;
+            FieldSlab s_k7 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s_k7.records.emplace_back(
+                TaskRecord{52U, 1U, 5201U, 7U, 40U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s_k9 = make_base_slab(2U, HorizonLane::Near, 1U, 1001LL);
+            s_k9.records.emplace_back(
+                TaskRecord{52U, 1U, 5202U, 9U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf_full.join_slab(s_k7).ok());
+            FE_CHECK(sf_full.join_slab(s_k9).ok());
+
+            // Bucket-40-only partial snapshot holds (ck=7, cv=1) + WM(ck=9, max_seq=1, max_cv=2).
+            auto b40_snap =
+                sf_full.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL, 40U, 40U);
+            FE_CHECK(b40_snap.ok());
+            StateField sf_b40;
+            FE_CHECK(sf_b40.join_slab(b40_snap.value).ok());
+            FE_CHECK(!sf_b40.can_settle_execution(52U, 1U));
+            FE_CHECK(!sf_b40.has_viable_settlement_path(52U, 1U));
+            FE_CHECK(sf_b40.collect_due_tasks(50000LL, 10U).empty());
+
+            // Adding (seq=2, ck=7, cv=3) turns bucket 40 into SupersededByCoalesce(cv=1); receiver
+            // with bucket 40 MUST STILL NOT revoke seq=1 because WM(ck=9, max_seq=1, max_cv=2) exists.
+            StateField sf_full_sup = sf_full;
+            FieldSlab s_seq2 = make_base_slab(1U, HorizonLane::Near, 2U, 1002LL);
+            s_seq2.records.emplace_back(
+                TaskRecord{52U, 2U, 5203U, 7U, 60U, ChannelKind::Delayed, 3U, {0x03U}});
+            FE_CHECK(sf_full_sup.join_slab(s_seq2).ok());
+            auto b40_sup_snap =
+                sf_full_sup.export_snapshot_slab(1U, HorizonLane::Near, 11U, 2000LL, 40U, 40U);
+            FE_CHECK(b40_sup_snap.ok());
+            StateField sf_b40_sup;
+            FE_CHECK(sf_b40_sup.join_slab(b40_sup_snap.value).ok());
+            FE_CHECK(!sf_b40_sup.can_settle_revocation(52U, 1U));
+            FE_CHECK(!sf_b40_sup.has_viable_settlement_path(52U, 1U));
+            FE_CHECK(sf_b40_sup.collect_settleable_revokes(50000LL, 10U).empty());
+
+            // Single-switch negative control: bucket-60-only snapshot holding the winning (ck=9, cv=2)
+            // CAN execute seq=1 once bucket 60 seals.
+            auto b60_snap =
+                sf_full.export_snapshot_slab(1U, HorizonLane::Near, 12U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_snap.ok());
+            StateField sf_b60;
+            FE_CHECK(sf_b60.join_slab(b60_snap.value).ok());
+            FE_CHECK(sf_b60.can_settle_execution(52U, 1U));
+            FE_CHECK(sf_b60.has_viable_settlement_path(52U, 1U));
+            const auto due = sf_b60.collect_due_tasks(65000LL, 10U);
+            FE_CHECK_EQ(due.size(), 1U);
+            FE_CHECK_EQ(due[0].task_id, 5202U);
+        }
+
+        // R3 P1 #3: submit_revoke MUST NOT ignore SupersededByCoalesce in another bucket unless
+        // target_due_bucket holds the live winning task (or an existing permanent revoke)
+        {
+            StateField sf_full;
+            FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s1.records.emplace_back(
+                TaskRecord{53U, 1U, 5301U, 7U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 1U, 1001LL);
+            s2.records.emplace_back(
+                TaskRecord{53U, 1U, 5302U, 7U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf_full.join_slab(s1).ok());
+            FE_CHECK(sf_full.join_slab(s2).ok());
+
+            // Positive: bucket-60-only snapshot has only SupersededByCoalesce(seq=1, b=60) + WM;
+            // submitting ExplicitCancel into arbitrary empty bucket 10 MUST be rejected.
+            auto b60_snap =
+                sf_full.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_snap.ok());
+            StateField sf_b60;
+            FE_CHECK(sf_b60.join_slab(b60_snap.value).ok());
+            FE_CHECK_EQ(
+                sf_b60.submit_revoke(
+                          RevokeTombstoneRecord{53U, 1U, 5301U, 10U, 1000LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+
+            // Single-switch negative control: on sf_full where bucket 40 holds the live winning task,
+            // submitting ExplicitCancel to bucket 40 (and idempotent retry on bucket 40) succeeds,
+            // while bucket 10 is still rejected.
+            FE_CHECK_EQ(
+                sf_full.submit_revoke(
+                           RevokeTombstoneRecord{53U, 1U, 5302U, 10U, 1000LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+            FE_CHECK(
+                sf_full.submit_revoke(
+                           RevokeTombstoneRecord{53U, 1U, 5302U, 40U, 1500LL, RevokeReason::ExplicitCancel})
+                    .ok());
+            FE_CHECK(
+                sf_full.submit_revoke(
+                           RevokeTombstoneRecord{53U, 1U, 5302U, 40U, 1500LL, RevokeReason::ExplicitCancel})
+                    .ok());
+        }
+
+        // R3 P1 #4: submit_revoke seal monotonicity via revoked_at_utc_ms (cannot re-open sealed bucket)
+        {
+            StateField sf;
+            FE_CHECK_EQ(sf.local_write_seal_bucket(), 0U);
+            FE_CHECK_EQ(
+                sf.submit_revoke(
+                      RevokeTombstoneRecord{54U, 1U, 5401U, 10U, 10250LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::BucketAlreadySealed);
+            FE_CHECK_EQ(sf.local_write_seal_bucket(), 10U);
+            // Retry with earlier revoked_at_utc_ms=1000 MUST STILL be rejected with BucketAlreadySealed
+            FE_CHECK_EQ(
+                sf.submit_revoke(
+                      RevokeTombstoneRecord{54U, 1U, 5401U, 10U, 1000LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::BucketAlreadySealed);
+            // Single-switch negative control: unsealed bucket 11 (> local_write_seal_bucket=10) succeeds
+            FE_CHECK(
+                sf.submit_revoke(
+                      RevokeTombstoneRecord{54U, 1U, 5401U, 11U, 1000LL, RevokeReason::ExplicitCancel})
+                    .ok());
+        }
+
+        // R3 P1 #5: Disk recovery MUST NOT treat un-settleable same-seq-superseded tombstone as
+        // a viable surviving predecessor
+        {
+            std::array<uint8_t, 32U> key{};
+            key.fill(0x7CU);
+            SyncProtocolConfig cfg{};
+            cfg.local_node_id = 1U;
+            cfg.local_boot_id = 105U;
+            cfg.shared_hmac_key = key;
+            cfg.cluster_members = {1U, 2U};
+
+            // Positive (same-key): seq=1 has winning v2 in b=40 (pruned by GC=50) and losing
+            // SupersededByCoalesce(v1) in b=60; seq=2 in b=60; settled_seq=0 -> MUST reject.
+            FieldSlab deadlock_slab = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            deadlock_slab.records.emplace_back(
+                RevokeTombstoneRecord{55U, 1U, 5501U, 60U, 0LL, RevokeReason::SupersededByCoalesce, 1U, 7U});
+            deadlock_slab.records.emplace_back(
+                TaskRecord{55U, 1U, 5502U, 7U, 40U, ChannelKind::Delayed, 2U, {0xAAU}});
+            deadlock_slab.records.emplace_back(
+                TaskRecord{55U, 2U, 5503U, 0U, 60U, ChannelKind::Delayed, 0U, {0xBBU}});
+
+            StateField sf_deadlock;
+            FE_CHECK(sf_deadlock.join_slab(deadlock_slab).ok());
+            SyncCoordinator coord_deadlock(cfg, /*start_as_observer=*/false);
+            FE_CHECK_EQ(coord_deadlock.restore_recovered_state(sf_deadlock, 50U).code,
+                        StatusCode::ObserverColdStart);
+            // Atomicity check: rejected recovery leaves sf_deadlock untouched
+            FE_CHECK_EQ(sf_deadlock.unsettled_tasks().size(), 2U);
+
+            // Positive (cross-key variant): seq=1 has losing live task (ck=7, cv=1) in b=60 and
+            // winning task (ck=9, cv=2) in pruned b=40; seq=2 in b=60 -> MUST also reject.
+            FieldSlab xkey_deadlock_slab = make_base_slab(1U, HorizonLane::Near, 2U, 1000LL);
+            xkey_deadlock_slab.records.emplace_back(
+                TaskRecord{56U, 1U, 5601U, 7U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            xkey_deadlock_slab.records.emplace_back(
+                TaskRecord{56U, 1U, 5602U, 9U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+            xkey_deadlock_slab.records.emplace_back(
+                TaskRecord{56U, 2U, 5603U, 0U, 60U, ChannelKind::Delayed, 0U, {0x03U}});
+
+            StateField sf_xkey;
+            FE_CHECK(sf_xkey.join_slab(xkey_deadlock_slab).ok());
+            SyncCoordinator coord_xkey(cfg, /*start_as_observer=*/false);
+            FE_CHECK_EQ(coord_xkey.restore_recovered_state(sf_xkey, 50U).code,
+                        StatusCode::ObserverColdStart);
+
+            // Single-switch negative control (a): authoritative cursor settled_seq=1 resolves seq=1
+            // cleanly so recovery succeeds with seq=2 ready.
+            const std::array<EntityCursorRecord, 1U> auth_cursors = {
+                EntityCursorRecord{55U, 1U, false, 0LL, 0LL},
+            };
+            SyncCoordinator coord_auth(cfg, /*start_as_observer=*/false);
+            FE_CHECK(coord_auth.restore_recovered_state(sf_deadlock, 50U, auth_cursors).ok());
+            FE_CHECK_EQ(sf_deadlock.unsettled_tasks().size(), 1U);
+            FE_CHECK(sf_deadlock.can_settle_execution(55U, 2U));
+
+            // Single-switch negative control (b): real cross-seq supersede (seq=1 superseded in b=60
+            // by seq=2 in b=60) IS a viable surviving predecessor and recovery succeeds.
+            FieldSlab viable_slab = make_base_slab(1U, HorizonLane::Near, 3U, 1000LL);
+            viable_slab.records.emplace_back(
+                TaskRecord{57U, 1U, 5701U, 7U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            viable_slab.records.emplace_back(
+                TaskRecord{57U, 2U, 5702U, 7U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+            StateField sf_viable;
+            FE_CHECK(sf_viable.join_slab(viable_slab).ok());
+            SyncCoordinator coord_viable(cfg, /*start_as_observer=*/false);
+            FE_CHECK(coord_viable.restore_recovered_state(sf_viable, 50U).ok());
+            FE_CHECK(sf_viable.has_viable_settlement_path(57U, 1U));
+            FE_CHECK(sf_viable.can_settle_revocation(57U, 1U));
+        }
+
+        // R3 #2 seal: submit_revoke MUST reject dominated non-permanent entry (or watermark-shadowed
+        // empty bucket) so a partial snapshot cannot falsely cancel an unseen winning bucket.
+        {
+            StateField sf_full;
+            FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+            s1.records.emplace_back(
+                TaskRecord{58U, 1U, 5801U, 7U, 60U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab s2 = make_base_slab(2U, HorizonLane::Near, 1U, 1001LL);
+            s2.records.emplace_back(
+                TaskRecord{58U, 1U, 5802U, 7U, 40U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf_full.join_slab(s1).ok());
+            FE_CHECK(sf_full.join_slab(s2).ok());
+
+            // Positive (same-key): bucket-60-only snapshot holds SupersededByCoalesce(seq=1, v1)
+            // + WM(ck=7, max_seq=1, max_cv=2). Targeting bucket 60 MUST return InvalidArgument and
+            // leave state clean so bucket-40 v2 executes normally once it arrives.
+            auto b60_snap =
+                sf_full.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_snap.ok());
+            StateField sf_b60;
+            FE_CHECK(sf_b60.join_slab(b60_snap.value).ok());
+            FE_CHECK_EQ(
+                sf_b60.submit_revoke(
+                          RevokeTombstoneRecord{58U, 1U, 5801U, 60U, 1500LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+            FE_CHECK(!sf_b60.can_settle_revocation(58U, 1U));
+            FE_CHECK(sf_b60.join_slab(s2).ok());
+            FE_CHECK(sf_b60.can_settle_execution(58U, 1U));
+            const auto due_v2 = sf_b60.collect_due_tasks(40250LL, 10U);
+            FE_CHECK_EQ(due_v2.size(), 1U);
+            FE_CHECK_EQ(due_v2[0].task_id, 5802U);
+            FE_CHECK_EQ(due_v2[0].due_bucket, 40U);
+
+            // Positive (watermark-only partial snapshot): empty bucket 80 shadowed by same-seq WM
+            // MUST also reject standalone ExplicitCancel.
+            auto b80_snap =
+                sf_full.export_snapshot_slab(1U, HorizonLane::Near, 11U, 2000LL, 80U, 80U);
+            FE_CHECK(b80_snap.ok());
+            StateField sf_b80;
+            FE_CHECK(sf_b80.join_slab(b80_snap.value).ok());
+            FE_CHECK(sf_b80.unsettled_tasks().empty());
+            FE_CHECK(sf_b80.unsettled_revokes().empty());
+            FE_CHECK_EQ(
+                sf_b80.submit_revoke(
+                          RevokeTombstoneRecord{58U, 1U, 5802U, 80U, 1500LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+
+            // Positive (cross-key dominated live task): bucket-40-only snapshot with losing live
+            // (ck=7, cv=1) + WM(ck=9, max_seq=1, max_cv=2) MUST reject ExplicitCancel on bucket 40.
+            StateField sf_xkey_full;
+            FieldSlab x1 = make_base_slab(1U, HorizonLane::Near, 2U, 1000LL);
+            x1.records.emplace_back(
+                TaskRecord{59U, 1U, 5901U, 7U, 40U, ChannelKind::Delayed, 1U, {0x01U}});
+            FieldSlab x2 = make_base_slab(2U, HorizonLane::Near, 2U, 1001LL);
+            x2.records.emplace_back(
+                TaskRecord{59U, 1U, 5902U, 9U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+            FE_CHECK(sf_xkey_full.join_slab(x1).ok());
+            FE_CHECK(sf_xkey_full.join_slab(x2).ok());
+            auto xb40_snap =
+                sf_xkey_full.export_snapshot_slab(1U, HorizonLane::Near, 12U, 2000LL, 40U, 40U);
+            FE_CHECK(xb40_snap.ok());
+            StateField sf_xb40;
+            FE_CHECK(sf_xb40.join_slab(xb40_snap.value).ok());
+            FE_CHECK_EQ(
+                sf_xb40.submit_revoke(
+                           RevokeTombstoneRecord{59U, 1U, 5901U, 40U, 1500LL, RevokeReason::ExplicitCancel})
+                    .code,
+                StatusCode::InvalidArgument);
+            FE_CHECK(sf_xb40.join_slab(x2).ok());
+            const auto due_x2 = sf_xb40.collect_due_tasks(60250LL, 10U);
+            FE_CHECK_EQ(due_x2.size(), 1U);
+            FE_CHECK_EQ(due_x2[0].task_id, 5902U);
+
+            // Single-switch negative controls:
+            // (a) Cross-seq supersede (WM.max_seq == 2 != 1): bucket-60 tombstone is undominated,
+            //     so ExplicitCancel on bucket 60 succeeds.
+            StateField sf_xseq;
+            FieldSlab s2_seq2 = make_base_slab(2U, HorizonLane::Near, 3U, 1002LL);
+            s2_seq2.records.emplace_back(
+                TaskRecord{58U, 2U, 5803U, 7U, 40U, ChannelKind::Delayed, 2U, {0x03U}});
+            FE_CHECK(sf_xseq.join_slab(s1).ok());
+            FE_CHECK(sf_xseq.join_slab(s2_seq2).ok());
+            auto b60_xseq =
+                sf_xseq.export_snapshot_slab(1U, HorizonLane::Near, 13U, 2000LL, 60U, 60U);
+            FE_CHECK(b60_xseq.ok());
+            StateField sf_b60_xseq;
+            FE_CHECK(sf_b60_xseq.join_slab(b60_xseq.value).ok());
+            FE_CHECK(sf_b60_xseq
+                         .submit_revoke(RevokeTombstoneRecord{58U, 1U, 5801U, 60U, 1500LL,
+                                                              RevokeReason::ExplicitCancel})
+                         .ok());
+
+            // (b) Cancelling the actual live winner on bucket 40 + idempotent retry succeeds.
+            FE_CHECK(sf_full
+                         .submit_revoke(RevokeTombstoneRecord{58U, 1U, 5802U, 40U, 1500LL,
+                                                              RevokeReason::ExplicitCancel})
+                         .ok());
+            FE_CHECK(sf_full
+                         .submit_revoke(RevokeTombstoneRecord{58U, 1U, 5802U, 40U, 1500LL,
+                                                              RevokeReason::ExplicitCancel})
+                         .ok());
+
+            // (c) Standalone ExplicitCancel on a clean entity/seq with no conflicting bucket or
+            //     same-seq watermark succeeds.
+            FE_CHECK(sf_full
+                         .submit_revoke(RevokeTombstoneRecord{61U, 1U, 6101U, 60U, 1500LL,
+                                                              RevokeReason::ExplicitCancel})
+                         .ok());
+        }
+
+        // Immutable Step Contract at local admission (StateField::submit_task):
+        // one (entity_id, seq) binds to one immutable (due_bucket, coalescing_key);
+        // re-keying/rescheduling must advance to a new seq.
+        {
+            StateField sf;
+            FE_CHECK(sf.submit_task(
+                           TaskRecord{62U, 1U, 6201U, 7U, 40U, ChannelKind::Delayed, 1U, {0x01U}},
+                           1000LL)
+                         .ok());
+            // Conflicting coalescing_key on same (entity_id, seq, due_bucket) MUST be rejected
+            // (both non-zero -> non-zero and non-zero -> zero).
+            FE_CHECK_EQ(
+                sf.submit_task(
+                      TaskRecord{62U, 1U, 6202U, 9U, 40U, ChannelKind::Delayed, 2U, {0x02U}},
+                      1001LL)
+                    .code,
+                StatusCode::InvalidArgument);
+            FE_CHECK_EQ(
+                sf.submit_task(
+                      TaskRecord{62U, 1U, 6203U, 0U, 40U, ChannelKind::Delayed, 0U, {0x03U}},
+                      1002LL)
+                    .code,
+                StatusCode::InvalidArgument);
+
+            // Uncoalesced (ck=0) -> coalesced (ck=7) on same (entity_id, seq) MUST be rejected.
+            FE_CHECK(sf.submit_task(
+                           TaskRecord{63U, 1U, 6301U, 0U, 40U, ChannelKind::Delayed, 0U, {0x01U}},
+                           1000LL)
+                         .ok());
+            FE_CHECK_EQ(
+                sf.submit_task(
+                      TaskRecord{63U, 1U, 6302U, 7U, 40U, ChannelKind::Delayed, 1U, {0x02U}},
+                      1001LL)
+                    .code,
+                StatusCode::InvalidArgument);
+
+            // Same (due_bucket, coalescing_key) retry / version bump succeeds.
+            FE_CHECK(sf.submit_task(
+                           TaskRecord{62U, 1U, 6204U, 7U, 40U, ChannelKind::Delayed, 2U, {0x04U}},
+                           1003LL)
+                         .ok());
+
+            // Single-switch negative control: advancing to seq=2 with new (due_bucket, ck) succeeds.
+            FE_CHECK(sf.submit_task(
+                           TaskRecord{62U, 2U, 6205U, 9U, 60U, ChannelKind::Delayed, 1U, {0x05U}},
+                           1004LL)
+                         .ok());
+
+            // Also reject conflicting coalescing_key against a SupersededByCoalesce tombstone or
+            // same-seq watermark alone (e.g., partial snapshot).
+            StateField sf_sup;
+            FE_CHECK(sf_sup.submit_task(
+                               TaskRecord{64U, 1U, 6401U, 7U, 40U, ChannelKind::Delayed, 1U, {0x01U}},
+                               1000LL)
+                         .ok());
+            FE_CHECK(sf_sup.submit_task(
+                               TaskRecord{64U, 2U, 6402U, 7U, 50U, ChannelKind::Delayed, 2U, {0x02U}},
+                               1001LL)
+                         .ok());
+            FE_CHECK_EQ(
+                sf_sup.submit_task(
+                          TaskRecord{64U, 1U, 6403U, 9U, 40U, ChannelKind::Delayed, 3U, {0x03U}},
+                          1002LL)
+                    .code,
+                StatusCode::InvalidArgument);
+
+            auto wm_only_snap =
+                sf.export_snapshot_slab(1U, HorizonLane::Near, 14U, 2000LL, 80U, 80U);
+            FE_CHECK(wm_only_snap.ok());
+            StateField sf_wm_only;
+            FE_CHECK(sf_wm_only.join_slab(wm_only_snap.value).ok());
+            FE_CHECK(sf_wm_only.unsettled_tasks().empty());
+            FE_CHECK_EQ(
+                sf_wm_only.submit_task(
+                              TaskRecord{62U, 1U, 6206U, 9U, 80U, ChannelKind::Delayed, 3U, {0x06U}},
+                              2001LL)
+                    .code,
+                StatusCode::InvalidArgument);
+            FE_CHECK_EQ(
+                sf_wm_only.submit_task(
+                              TaskRecord{62U, 1U, 6207U, 0U, 80U, ChannelKind::Delayed, 0U, {0x07U}},
+                              2002LL)
+                    .code,
+                StatusCode::InvalidArgument);
+        }
+    }
+}
+
+// ============================================================================
+// Group 11: Stage 2.2 persist-before-visible, single-bucket sink fencing, A1 verifier
+// ============================================================================
+
+void test_stage2_2_persist_fencing_and_outcome_verifier() {
+    // 11a: an in-flight execution begun under gen g1 cannot settle after bucket 300 is
+    // fenced to a higher generation; negative control without the fence settles normally.
+    {
+        InMemoryLinearizableSink sink;
+        const SlotGen s0 = make_slot_gen(0U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, s0, 1U).status.ok());
+        const EpochGen g1 = make_epoch_gen(1U, 1U);
+        const EpochGen g2 = next_ballot_above(g1, 2U);
+        TaskRecord t{70U, 1U, 7001U, 0U, 300U, ChannelKind::Immediate, 0U, {}};
+        SinkFenceToken f{1U, g1, 300U, 0U, s0};
+        const auto begun = sink.begin_execute(t, f, 400000LL);
+        FE_CHECK(begun.status.ok());
+        FE_CHECK(begun.execution_ticket != 0ULL);
+        FE_CHECK_EQ(sink.active_execution_count(), 1U);
+        f.execution_ticket = begun.execution_ticket;
+
+        FE_CHECK(sink.fence_bucket(300U, g2).ok());
+        const auto stale = sink.complete_execute(t, f, 400001LL);
+        FE_CHECK_EQ(stale.status.code, StatusCode::StaleGeneration);
+        FE_CHECK_EQ(stale.terminal_outcome, TerminalOutcome::Pending);
+        FE_CHECK_EQ(sink.query_outcome(70U, 1U), TerminalOutcome::Pending);
+        FE_CHECK_EQ(sink.active_execution_count(), 0U);
+        FE_CHECK(!sink.query_outcome_record(70U, 1U).has_value());
+
+        InMemoryLinearizableSink control;
+        FE_CHECK(control.try_claim_slot(0U, s0, 1U).status.ok());
+        SinkFenceToken fc{1U, g1, 300U, 0U, s0};
+        const auto begun_c = control.begin_execute(t, fc, 400000LL);
+        FE_CHECK(begun_c.status.ok());
+        fc.execution_ticket = begun_c.execution_ticket;
+        const auto done_c = control.complete_execute(t, fc, 400002LL);
+        FE_CHECK(done_c.status.ok());
+        FE_CHECK_EQ(done_c.terminal_outcome, TerminalOutcome::Executed);
+        const auto rec = control.query_outcome_record(70U, 1U);
+        FE_CHECK(rec.has_value());
+        FE_CHECK_EQ(rec->due_bucket, 300U);
+        FE_CHECK_EQ(rec->settled_at_utc_ms, 400002LL);
+    }
+
+    // 11b: a mismatched execution ticket neither settles nor releases the registration;
+    // abort with the exact ticket releases it and leaves the task Pending.
+    {
+        InMemoryLinearizableSink sink;
+        const SlotGen s0 = make_slot_gen(0U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, s0, 1U).status.ok());
+        const EpochGen g1 = make_epoch_gen(1U, 1U);
+        TaskRecord t{71U, 1U, 7101U, 0U, 310U, ChannelKind::Immediate, 0U, {}};
+        SinkFenceToken f{1U, g1, 310U, 0U, s0};
+        const auto begun = sink.begin_execute(t, f, 400000LL);
+        FE_CHECK(begun.status.ok());
+
+        SinkFenceToken wrong = f;
+        wrong.execution_ticket = begun.execution_ticket + 1U;
+        FE_CHECK_EQ(sink.complete_execute(t, wrong, 400001LL).status.code,
+                    StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.abort_execute(t, wrong).code, StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.active_execution_count(), 1U);
+        FE_CHECK_EQ(sink.query_outcome(71U, 1U), TerminalOutcome::Pending);
+
+        SinkFenceToken right = f;
+        right.execution_ticket = begun.execution_ticket;
+        FE_CHECK(sink.abort_execute(t, right).ok());
+        FE_CHECK_EQ(sink.active_execution_count(), 0U);
+        FE_CHECK_EQ(sink.query_outcome(71U, 1U), TerminalOutcome::Pending);
+        // The slot is free again: a fresh begin succeeds and settles.
+        const auto again = sink.begin_execute(t, f, 400003LL);
+        FE_CHECK(again.status.ok());
+        right.execution_ticket = again.execution_ticket;
+        FE_CHECK(sink.complete_execute(t, right, 400004LL).status.ok());
+        FE_CHECK_EQ(sink.query_outcome(71U, 1U), TerminalOutcome::Executed);
+    }
+
+    // 11c: fencing is scoped to one local bucket: fencing bucket 321 leaves an in-flight
+    // execution on bucket 320 (and its generation) untouched.
+    {
+        InMemoryLinearizableSink sink;
+        const SlotGen s0 = make_slot_gen(0U, 1U);
+        const SlotGen s1 = make_slot_gen(0U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, s0, 1U).status.ok());
+        FE_CHECK(sink.try_claim_slot(1U, s1, 1U).status.ok());
+        const EpochGen g1 = make_epoch_gen(1U, 1U);
+        const EpochGen g2 = next_ballot_above(g1, 2U);
+        TaskRecord ta{72U, 1U, 7201U, 0U, 320U, ChannelKind::Immediate, 0U, {}};
+        TaskRecord tb{73U, 1U, 7301U, 0U, 321U, ChannelKind::Immediate, 0U, {}};
+        SinkFenceToken fa{1U, g1, 320U, 0U, s0};
+        SinkFenceToken fb{1U, g1, 321U, 1U, s1};
+        const auto ba = sink.begin_execute(ta, fa, 400000LL);
+        const auto bb = sink.begin_execute(tb, fb, 400000LL);
+        FE_CHECK(ba.status.ok());
+        FE_CHECK(bb.status.ok());
+        FE_CHECK_EQ(sink.max_concurrent_active(), 2U);
+        fa.execution_ticket = ba.execution_ticket;
+        fb.execution_ticket = bb.execution_ticket;
+
+        FE_CHECK(sink.fence_bucket(321U, g2).ok());
+        FE_CHECK_EQ(sink.query_bucket_gen(320U).value, g1);
+        FE_CHECK_EQ(sink.complete_execute(tb, fb, 400001LL).status.code,
+                    StatusCode::StaleGeneration);
+        FE_CHECK(sink.complete_execute(ta, fa, 400001LL).status.ok());
+        FE_CHECK_EQ(sink.query_outcome(72U, 1U), TerminalOutcome::Executed);
+        FE_CHECK_EQ(sink.query_outcome(73U, 1U), TerminalOutcome::Pending);
+        FE_CHECK_EQ(sink.max_concurrent_active(), 2U);
+    }
+
+    SyncProtocolConfig cfg1{};
+    cfg1.local_node_id = 1U;
+    cfg1.local_boot_id = 11U;
+    cfg1.shared_hmac_key = test_hmac_key();
+    SyncProtocolConfig cfg3 = cfg1;
+    cfg3.local_node_id = 3U;
+    cfg3.local_boot_id = 33U;
+
+    // 11d: a failing storage backend aborts a local submission batch before it becomes
+    // visible: zero state mutations, zero frames.
+    {
+        SyncCoordinator coord1(cfg1, /*start_as_observer=*/false);
+        FE_CHECK(coord1.bootstrap_initial_cluster(0U).ok());
+        StateField state(StateFieldConfig{1000LL, 250LL, 5000LL, 10000U});
+        SpyStorageBackend spy;
+        spy.fail_sync = true;
+        FieldSlab batch = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        batch.records.emplace_back(
+            TaskRecord{80U, 1U, 8001U, 0U, 50U, ChannelKind::Delayed, 0U, {0x01U}});
+        int visible_calls = 0;
+        auto failed = persist_intent_then(coord1, spy, batch, UdpMessageKind::SlabChunk, [&]() {
+            ++visible_calls;
+            FE_CHECK(state.join_slab(batch).ok());
+        });
+        FE_CHECK_EQ(failed.status.code, StatusCode::IoError);
+        FE_CHECK(failed.value.empty());
+        FE_CHECK_EQ(visible_calls, 0);
+        FE_CHECK(state.unsettled_tasks().empty());
+
+        spy.fail_sync = false;
+        spy.call_log.clear();
+        auto ok = persist_intent_then(coord1, spy, batch, UdpMessageKind::SlabChunk, [&]() {
+            spy.call_log.emplace_back("visible");
+            ++visible_calls;
+            FE_CHECK(state.join_slab(batch).ok());
+        });
+        FE_CHECK(ok.ok());
+        FE_CHECK_EQ(visible_calls, 1);
+        FE_CHECK_EQ(state.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(spy.call_log.size(), 3U);
+        FE_CHECK_EQ(spy.call_log[0], std::string("append"));
+        FE_CHECK_EQ(spy.call_log[1], std::string("sync"));
+        FE_CHECK_EQ(spy.call_log[2], std::string("visible"));
+    }
+
+    // 11g: the independent per-key verifier accepts an exact match and rejects a single
+    // swap of one revoke between two seqs of the same entity, premature executions,
+    // premature explicit revokes and out-of-order explicit revokes; only a revoke the sink
+    // recorded as SupersededByCoalesce is exempt from maturity and causal order.
+    {
+        std::map<OutcomeKey, char> expected;
+        append_expected_outcomes(WorkloadSpec{1U, 0U, 6U, 60U, 20U}, expected);
+        FE_CHECK_EQ(expected.size(), 60U);
+        FE_CHECK_EQ(expected.at(OutcomeKey{1000001U, 1U}), kOutcomeRevoked);
+        FE_CHECK_EQ(expected.at(OutcomeKey{1000001U, 2U}), kOutcomeExecuted);
+        constexpr int64_t kBucketMs = 250LL;
+        constexpr int64_t kSealMs = kDefaultClockSkewSealMs;
+        auto seal_point = [](BucketId due) {
+            return static_cast<UtcMs>(due) * kBucketMs + kSealMs;
+        };
+        std::vector<ObservedOutcome> exact;
+        uint64_t order = 0U;
+        for (const auto& [key, out] : expected) {
+            // Due buckets deliberately not monotone in seq: only settle order is causal.
+            const BucketId due = 100U + (key.second % 3U);
+            exact.push_back(ObservedOutcome{
+                key.first, key.second, out, due, seal_point(due) + 5LL, ++order,
+                out == kOutcomeRevoked ? kRevokeKindExplicit : kRevokeKindNone});
+        }
+        const OutcomeVerdict pass = verify_settled_outcomes(expected, exact, kBucketMs, kSealMs);
+        FE_CHECK(pass.ok());
+        FE_CHECK_EQ(pass.observed_keys, 60U);
+        // Settling exactly at the seal point is mature.
+        std::vector<ObservedOutcome> at_seal = exact;
+        for (ObservedOutcome& o : at_seal) {
+            o.settled_at_utc_ms = seal_point(o.due_bucket);
+        }
+        FE_CHECK(verify_settled_outcomes(expected, at_seal, kBucketMs, kSealMs).ok());
+
+        std::vector<ObservedOutcome> swapped = exact;
+        for (ObservedOutcome& o : swapped) {
+            if (o.entity_id == 1000001U && o.seq == 1U) {
+                o.outcome = kOutcomeExecuted;
+                o.revoke_kind = kRevokeKindNone;
+            } else if (o.entity_id == 1000001U && o.seq == 2U) {
+                o.outcome = kOutcomeRevoked;
+                o.revoke_kind = kRevokeKindExplicit;
+            }
+        }
+        const OutcomeVerdict swap = verify_settled_outcomes(expected, swapped, kBucketMs, kSealMs);
+        FE_CHECK(!swap.ok());
+        FE_CHECK_EQ(swap.outcome_mismatches, 2U);
+        FE_CHECK_EQ(swap.missing_keys, 0U);
+        FE_CHECK_EQ(swap.dual_outcomes, 0U);
+
+        std::vector<ObservedOutcome> dual = exact;
+        dual.push_back(ObservedOutcome{1000002U, 1U, kOutcomeRevoked, 101U, seal_point(101U),
+                                       9999U, kRevokeKindExplicit});
+        FE_CHECK_EQ(verify_settled_outcomes(expected, dual, kBucketMs, kSealMs).dual_outcomes,
+                    1U);
+
+        // Premature execution: past the bucket end but before the seal margin elapsed.
+        std::vector<ObservedOutcome> early = exact;
+        for (ObservedOutcome& o : early) {
+            if (o.outcome == kOutcomeExecuted) {
+                o.settled_at_utc_ms = seal_point(o.due_bucket) - 1LL;
+                break;
+            }
+        }
+        const OutcomeVerdict early_v = verify_settled_outcomes(expected, early, kBucketMs, kSealMs);
+        FE_CHECK(!early_v.ok());
+        FE_CHECK_EQ(early_v.immature_executions, 1U);
+        FE_CHECK_EQ(early_v.immature_revokes, 0U);
+
+        // Premature explicit revoke is rejected; the same row recorded as coalesced passes.
+        std::vector<ObservedOutcome> early_rev = exact;
+        ObservedOutcome* early_rev_row = nullptr;
+        for (ObservedOutcome& o : early_rev) {
+            if (o.outcome == kOutcomeRevoked) {
+                o.settled_at_utc_ms = seal_point(o.due_bucket) - 1LL;
+                early_rev_row = &o;
+                break;
+            }
+        }
+        FE_CHECK(early_rev_row != nullptr);
+        const OutcomeVerdict early_rev_v =
+            verify_settled_outcomes(expected, early_rev, kBucketMs, kSealMs);
+        FE_CHECK(!early_rev_v.ok());
+        FE_CHECK_EQ(early_rev_v.immature_revokes, 1U);
+        FE_CHECK_EQ(early_rev_v.immature_executions, 0U);
+        early_rev_row->revoke_kind = kRevokeKindCoalesced;
+        FE_CHECK(verify_settled_outcomes(expected, early_rev, kBucketMs, kSealMs).ok());
+
+        // An executed seq settled before a lower seq of the same entity is a causal violation.
+        std::vector<ObservedOutcome> reordered = exact;
+        bool moved_exec = false;
+        for (ObservedOutcome& o : reordered) {
+            if (o.seq >= 2U && o.outcome == kOutcomeExecuted) {
+                o.settle_order = 0U;
+                moved_exec = true;
+                break;
+            }
+        }
+        FE_CHECK(moved_exec);
+        FE_CHECK(verify_settled_outcomes(expected, reordered, kBucketMs, kSealMs)
+                     .causal_order_violations >= 1U);
+
+        // Out-of-order explicit revoke is rejected; the coalesced variant is allowed.
+        std::vector<ObservedOutcome> ooo_rev = exact;
+        ObservedOutcome* ooo_row = nullptr;
+        for (ObservedOutcome& o : ooo_rev) {
+            if (o.seq >= 2U && o.outcome == kOutcomeRevoked) {
+                o.settle_order = 0U;
+                ooo_row = &o;
+                break;
+            }
+        }
+        FE_CHECK(ooo_row != nullptr);
+        const OutcomeVerdict ooo_v = verify_settled_outcomes(expected, ooo_rev, kBucketMs, kSealMs);
+        FE_CHECK(!ooo_v.ok());
+        FE_CHECK(ooo_v.causal_order_violations >= 1U);
+        ooo_row->revoke_kind = kRevokeKindCoalesced;
+        ooo_row->settled_at_utc_ms = seal_point(ooo_row->due_bucket) - 100LL;
+        FE_CHECK(verify_settled_outcomes(expected, ooo_rev, kBucketMs, kSealMs).ok());
+
+        std::vector<ObservedOutcome> missing(exact.begin() + 1, exact.end());
+        FE_CHECK_EQ(verify_settled_outcomes(expected, missing, kBucketMs, kSealMs).missing_keys,
+                    1U);
+
+        // The sink records the revoke reason that the verifier relies on.
+        InMemoryLinearizableSink rsink(InMemoryLinearizableSinkConfig{kBucketMs, kSealMs});
+        const EpochGen rg = make_epoch_gen(1U, 1U);
+        RevokeTombstoneRecord explicit_rev{};
+        explicit_rev.entity_id = 77U;
+        explicit_rev.target_seq = 1U;
+        explicit_rev.target_due_bucket = 10U;
+        explicit_rev.reason = RevokeReason::ExplicitCancel;
+        SinkFenceToken rf{1U, rg, 10U, 0U, 0U};
+        FE_CHECK_EQ(rsink.try_revoke(explicit_rev, rf, 10LL * kBucketMs).status.code,
+                    StatusCode::BucketNotMature);
+        FE_CHECK(rsink.try_revoke(explicit_rev, rf, seal_point(10U)).status.ok());
+        const auto xr = rsink.query_outcome_record(77U, 1U);
+        FE_CHECK(xr.has_value());
+        FE_CHECK(xr->revoke_reason == RevokeReason::ExplicitCancel);
+        RevokeTombstoneRecord coalesced_rev = explicit_rev;
+        coalesced_rev.entity_id = 78U;
+        coalesced_rev.reason = RevokeReason::SupersededByCoalesce;
+        FE_CHECK(rsink.try_revoke(coalesced_rev, rf, 10LL * kBucketMs).status.ok());
+        const auto cr = rsink.query_outcome_record(78U, 1U);
+        FE_CHECK(cr.has_value());
+        FE_CHECK(cr->revoke_reason == RevokeReason::SupersededByCoalesce);
+    }
+
+    // 11h: execution tickets are strictly positive; a zero or stale ticket can neither settle
+    // nor release a newer execution of the same key, and the exact ticket succeeds.
+    {
+        InMemoryLinearizableSink sink;
+        const SlotGen s0 = make_slot_gen(0U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, s0, 1U).status.ok());
+        const EpochGen g1 = make_epoch_gen(1U, 1U);
+        TaskRecord t{79U, 1U, 7901U, 0U, 330U, ChannelKind::Immediate, 0U, {}};
+        SinkFenceToken f{1U, g1, 330U, 0U, s0};
+        const auto first = sink.begin_execute(t, f, 400000LL);
+        FE_CHECK(first.status.ok());
+        FE_CHECK(first.execution_ticket > 0ULL);
+
+        SinkFenceToken zero = f;
+        zero.execution_ticket = 0ULL;
+        FE_CHECK_EQ(sink.complete_execute(t, zero, 400001LL).status.code,
+                    StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.abort_execute(t, zero).code, StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.active_execution_count(), 1U);
+        FE_CHECK_EQ(sink.query_outcome(79U, 1U), TerminalOutcome::Pending);
+
+        SinkFenceToken stale = f;
+        stale.execution_ticket = first.execution_ticket;
+        FE_CHECK(sink.abort_execute(t, stale).ok());
+        const auto second = sink.begin_execute(t, f, 400002LL);
+        FE_CHECK(second.status.ok());
+        FE_CHECK(second.execution_ticket > first.execution_ticket);
+        // The stale ticket from the aborted attempt is rejected and leaves the newer entry.
+        FE_CHECK_EQ(sink.complete_execute(t, stale, 400003LL).status.code,
+                    StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.abort_execute(t, stale).code, StatusCode::InvalidArgument);
+        FE_CHECK_EQ(sink.active_execution_count(), 1U);
+        FE_CHECK_EQ(sink.query_outcome(79U, 1U), TerminalOutcome::Pending);
+
+        SinkFenceToken exact_t = f;
+        exact_t.execution_ticket = second.execution_ticket;
+        FE_CHECK(sink.complete_execute(t, exact_t, 400004LL).status.ok());
+        FE_CHECK_EQ(sink.active_execution_count(), 0U);
+        FE_CHECK_EQ(sink.query_outcome(79U, 1U), TerminalOutcome::Executed);
+
+        // Exception rollback path: InFlightRollbackGuard releases its own ticket on throw,
+        // and NEVER clobbers a newer execution ticket registered for the same key/slot.
+        TaskRecord t_ex{79U, 2U, 7902U, 0U, 330U, ChannelKind::Immediate, 0U, {}};
+        sink.set_in_flight_hook([&](const TaskRecord&, const SinkFenceToken&) {
+            throw std::runtime_error("simulated hook failure");
+        });
+        bool caught = false;
+        try {
+            (void)sink.try_execute(t_ex, f, 400005LL);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        sink.set_in_flight_hook({});
+        FE_CHECK(caught);
+        FE_CHECK_EQ(sink.active_execution_count(), 0U);
+        FE_CHECK_EQ(sink.query_outcome(79U, 2U), TerminalOutcome::Pending);
+
+        uint64_t newer_ticket = 0ULL;
+        sink.set_in_flight_hook([&](const TaskRecord& active_task, const SinkFenceToken& active_fence) {
+            FE_CHECK(active_fence.execution_ticket > 0ULL);
+            FE_CHECK(sink.abort_execute(active_task, active_fence).ok());
+            const auto restarted = sink.begin_execute(active_task, f, 400006LL);
+            FE_CHECK(restarted.status.ok());
+            FE_CHECK(restarted.execution_ticket != active_fence.execution_ticket);
+            newer_ticket = restarted.execution_ticket;
+            throw std::runtime_error("stale guard unwind");
+        });
+        caught = false;
+        try {
+            (void)sink.try_execute(t_ex, f, 400006LL);
+        } catch (const std::runtime_error&) {
+            caught = true;
+        }
+        sink.set_in_flight_hook({});
+        FE_CHECK(caught);
+        FE_CHECK(newer_ticket > 0ULL);
+        // The stale rollback guard must have left the newer ticket intact.
+        FE_CHECK_EQ(sink.active_execution_count(), 1U);
+        SinkFenceToken finish_new = f;
+        finish_new.execution_ticket = newer_ticket;
+        FE_CHECK(sink.complete_execute(t_ex, finish_new, 400007LL).status.ok());
+        FE_CHECK_EQ(sink.active_execution_count(), 0U);
+        FE_CHECK_EQ(sink.query_outcome(79U, 2U), TerminalOutcome::Executed);
+    }
+
+    // 11k: Finding 3 — observer cold-start full snapshot persists+fsyncs BEFORE becoming visible
+    // or transitioning out of Observer on durable nodes.
+    {
+        SpyStorageBackend spy;
+        SyncCoordinator obs(cfg3, /*start_as_observer=*/true);
+        StateField obs_state;
+        PermitFieldConfig pf_cfg{};
+        pf_cfg.local_node_id = 3U;
+        pf_cfg.c_max = 2U;
+        pf_cfg.initial_member_nodes = {1U, 2U, 3U};
+        PermitField obs_permits(pf_cfg);
+
+        TaskRecord t{85U, 1U, 8501U, 0U, 520U, ChannelKind::Immediate, 0U, {7U}};
+        OwnershipLeaseRecord lease{520U, 1U, make_epoch_gen(1U, 1U), {}};
+        PermitFluxRecord f0{1U, 1U, 0U, make_slot_gen(1U, 1U), 1U, 1U};
+        PermitFluxRecord f1{2U, 2U, 1U, make_slot_gen(1U, 2U), 1U, 1U};
+
+        FieldSlab snap_slab{};
+        snap_slab.header.flags = 0x0001U;  // Full-state snapshot flag
+        snap_slab.header.origin_node_id = 1U;
+        snap_slab.header.lane_id = static_cast<uint8_t>(HorizonLane::Near);
+        snap_slab.header.slab_seq = 7U;
+        snap_slab.header.created_utc_ms = 520000LL;
+        snap_slab.records.emplace_back(t);
+        snap_slab.records.emplace_back(lease);
+        snap_slab.records.emplace_back(f0);
+        snap_slab.records.emplace_back(f1);
+
+        ObserverBootstrapSnapshot snap{};
+        snap.unsettled_tasks = {t};
+        snap.bucket_leases = {lease};
+        snap.permit_flux_ledger = {f0, f1};
+        snap.known_seq_vector = {EntityKnownSeq{85U, 1U}};
+        snap.observed_gc_watermark = 0ULL;
+        snap.observed_epoch_gen = lease.epoch_gen;
+        snap.verified_from_cluster_and_sink = true;
+
+        // Negative control: fsync fails -> Observer stays Observer, state/permits untouched.
+        spy.fail_sync = true;
+        const Status failed =
+            obs.complete_observer_bootstrap(snap, obs_state, obs_permits, spy, snap_slab);
+        FE_CHECK_EQ(failed.code, StatusCode::IoError);
+        FE_CHECK_EQ(obs.role_state(), NodeRoleState::ColdStartObserver);
+        FE_CHECK(!obs.can_participate_in_writes());
+        FE_CHECK(obs_state.unsettled_tasks().empty());
+        FE_CHECK(!obs_state.lease_for(520U).has_value());
+
+        // Positive control: fsync succeeds -> slab persisted, Observer transitions to Active.
+        spy.fail_sync = false;
+        const int appends_before = spy.append_calls;
+        const int syncs_before = spy.sync_calls;
+        const Status ok =
+            obs.complete_observer_bootstrap(snap, obs_state, obs_permits, spy, snap_slab);
+        FE_CHECK(ok.ok());
+        FE_CHECK_EQ(spy.append_calls, appends_before + 1);
+        FE_CHECK_EQ(spy.sync_calls, syncs_before + 1);
+        FE_CHECK(obs.can_participate_in_writes());
+        FE_CHECK_EQ(obs_state.unsettled_tasks().size(), 1U);
+        FE_CHECK(obs_state.lease_for(520U).has_value());
+    }
+
+}
+
+void test_stage2_3_pure_field_theory_three_invariants() {
+    // 12a: P0 33rd-Task Cluster Stall Fix (filter BEFORE truncation + fair entity rotation)
+    {
+        StateFieldConfig cfg{};
+        cfg.bucket_width_ms = 1000LL;
+        cfg.clock_skew_seal_ms = 250LL;
+        StateField sf(cfg);
+
+        // 32 remote-owned due tasks in bucket 10 (owned by node 2) + 1 local-owned task in bucket 11 (node 1).
+        FieldSlab s = make_base_slab(2U, HorizonLane::Near, 1U, 1000LL);
+        s.records.emplace_back(OwnershipLeaseRecord{10U, 2U, make_epoch_gen(1U, 2U), {}});
+        s.records.emplace_back(OwnershipLeaseRecord{11U, 1U, make_epoch_gen(1U, 1U), {}});
+        for (EntityId eid = 1U; eid <= 32U; ++eid) {
+            s.records.emplace_back(
+                TaskRecord{eid, 1U, 1000U + eid, 0U, 10U, ChannelKind::Delayed, 0U, {1U}});
+        }
+        s.records.emplace_back(
+            TaskRecord{33U, 1U, 1033U, 0U, 11U, ChannelKind::Delayed, 0U, {1U}});
+        FE_CHECK(sf.join_slab(s).ok());
+
+        const UtcMs sealed_now = 12000LL;  // Both buckets 10 and 11 are sealed.
+
+        // Negative control: legacy 2-arg collector truncates at 32 BEFORE lease filter -> hides #33.
+        const auto legacy = sf.collect_due_tasks(sealed_now, 32U);
+        FE_CHECK_EQ(legacy.size(), 32U);
+        bool saw_33_legacy = false;
+        for (const auto& t : legacy) {
+            if (t.entity_id == 33U) {
+                saw_33_legacy = true;
+            }
+        }
+        FE_CHECK(!saw_33_legacy);
+
+        // Filtered collector evaluates local eligibility BEFORE truncation -> #33 is collected immediately.
+        const auto filtered = sf.collect_due_tasks_filtered(
+            sealed_now, 32U,
+            [&](const TaskRecord& t) -> bool {
+                const auto lease = sf.lease_for(t.due_bucket);
+                return !lease.has_value() || lease->owner_node_id == 1U;
+            },
+            0ULL);
+        FE_CHECK_EQ(filtered.size(), 1U);
+        FE_CHECK_EQ(filtered[0].entity_id, 33U);
+
+        // Symmetric check for settleable revokes: 32 remote revokes in bucket 20 + 1 local revoke in bucket 21.
+        StateField sf_rev(cfg);
+        FieldSlab sr = make_base_slab(2U, HorizonLane::Near, 2U, 1000LL);
+        sr.records.emplace_back(OwnershipLeaseRecord{20U, 2U, make_epoch_gen(1U, 2U), {}});
+        sr.records.emplace_back(OwnershipLeaseRecord{21U, 1U, make_epoch_gen(1U, 1U), {}});
+        for (EntityId eid = 1U; eid <= 32U; ++eid) {
+            sr.records.emplace_back(RevokeTombstoneRecord{
+                eid, 1U, 2000U + eid, 20U, 1000LL, RevokeReason::ExplicitCancel});
+        }
+        sr.records.emplace_back(
+            RevokeTombstoneRecord{33U, 1U, 2033U, 21U, 1000LL, RevokeReason::ExplicitCancel});
+        FE_CHECK(sf_rev.join_slab(sr).ok());
+
+        const auto rev_filtered = sf_rev.collect_settleable_revokes_filtered(
+            25000LL, 32U,
+            [&](const RevokeTombstoneRecord& r) -> bool {
+                const auto lease = sf_rev.lease_for(r.target_due_bucket);
+                return !lease.has_value() || lease->owner_node_id == 1U;
+            },
+            0ULL);
+        FE_CHECK_EQ(rev_filtered.size(), 1U);
+        FE_CHECK_EQ(rev_filtered[0].entity_id, 33U);
+
+        // Fair entity rotation visits all 40 local entities across 4 batches of 10 and wraps around.
+        StateField sf_rot(cfg);
+        FieldSlab srot = make_base_slab(1U, HorizonLane::Near, 3U, 1000LL);
+        for (EntityId eid = 1U; eid <= 40U; ++eid) {
+            srot.records.emplace_back(
+                TaskRecord{eid, 1U, 3000U + eid, 0U, 10U, ChannelKind::Delayed, 0U, {1U}});
+        }
+        FE_CHECK(sf_rot.join_slab(srot).ok());
+
+        EntityId cursor = 0ULL;
+        std::unordered_set<EntityId> visited;
+        for (int round = 0; round < 4; ++round) {
+            const auto batch = sf_rot.collect_due_tasks_filtered(
+                sealed_now, 10U, [](const TaskRecord&) { return true; }, cursor);
+            FE_CHECK_EQ(batch.size(), 10U);
+            for (const auto& t : batch) {
+                visited.insert(t.entity_id);
+            }
+            cursor = batch.back().entity_id;
+        }
+        FE_CHECK_EQ(visited.size(), 40U);
+        FE_CHECK_EQ(cursor, 40U);
+        const auto wrap_batch = sf_rot.collect_due_tasks_filtered(
+            sealed_now, 5U, [](const TaskRecord&) { return true; }, cursor);
+        FE_CHECK_EQ(wrap_batch.size(), 5U);
+        FE_CHECK_EQ(wrap_batch[0].entity_id, 1U);
+    }
+
+    // 12b: Invariant 1 — Immortal Entity O(1) Sink History Reduction (10,000 alternating exec/revoke)
+    {
+        InMemoryLinearizableSink sink;
+        const EpochGen slot_gen = make_epoch_gen(1U, 1U);
+        FE_CHECK(sink.try_claim_slot(0U, slot_gen, 1U).status.ok());
+
+        constexpr EntityId kImmortalEntity = 700U;
+        constexpr SeqNo kTotalSteps = 10000U;
+        EpochGen last_owner_gen = 0U;
+
+        for (SeqNo seq = 1U; seq <= kTotalSteps; ++seq) {
+            const BucketId bucket = 10U + (seq / 100U);
+            const EpochGen owner_gen = make_epoch_gen(1U, 1U);
+            const UtcMs step_now = static_cast<UtcMs>((bucket + 2U) * 1000U);
+            last_owner_gen = owner_gen;
+            SinkFenceToken fence{};
+            fence.owner_node_id = 1U;
+            fence.owner_gen = owner_gen;
+            fence.bucket_id = bucket;
+            fence.permit_slot_id = 0U;
+            fence.permit_slot_gen = slot_gen;
+
+            if ((seq % 2U) == 1U) {
+                TaskRecord task{kImmortalEntity, seq, 100000U + seq, 0U, bucket,
+                                ChannelKind::Immediate, 0U, {1U}};
+                const auto res = sink.try_execute(task, fence, step_now);
+                FE_CHECK(res.status.ok());
+                FE_CHECK_EQ(res.terminal_outcome, TerminalOutcome::Executed);
+            } else {
+                RevokeTombstoneRecord rev{kImmortalEntity, seq, 100000U + seq, bucket,
+                                          step_now, RevokeReason::ExplicitCancel};
+                const auto res = sink.try_revoke(rev, fence, step_now);
+                FE_CHECK(res.status.ok());
+                FE_CHECK_EQ(res.terminal_outcome, TerminalOutcome::Revoked);
+            }
+            if ((seq % 1000U) == 0U && bucket > 10U) {
+                FE_CHECK(sink.advance_gc_watermark(bucket - 1U, owner_gen).ok());
+            }
+        }
+
+        const BucketId final_bucket = 10U + (kTotalSteps / 100U);
+        FE_CHECK(sink.advance_gc_watermark(final_bucket, last_owner_gen).ok());
+
+        // O(1) space proof: 0 historical outcomes retained, exactly 1 integer in settled_seq_.
+        FE_CHECK_EQ(sink.settled_outcome_count(), 0U);
+        FE_CHECK_EQ(sink.settled_seq_entity_count(), 1U);
+        FE_CHECK_EQ(sink.query_settled_seq(kImmortalEntity), kTotalSteps);
+
+        // Replay of any pruned historical step <= 10000 MUST be rejected with AlreadySettled.
+        const UtcMs post_now = static_cast<UtcMs>((final_bucket + 3U) * 1000U);
+        for (const SeqNo replay_seq : {SeqNo{1U}, SeqNo{5000U}, kTotalSteps}) {
+            SinkFenceToken fence{};
+            fence.owner_node_id = 1U;
+            fence.owner_gen = last_owner_gen;
+            fence.bucket_id = final_bucket + 1U;
+            fence.permit_slot_id = 0U;
+            fence.permit_slot_gen = slot_gen;
+            TaskRecord replay_task{kImmortalEntity, replay_seq, 999U, 0U, final_bucket + 1U,
+                                   ChannelKind::Immediate, 0U, {}};
+            const auto exec_replay = sink.try_execute(replay_task, fence, post_now);
+            FE_CHECK_EQ(exec_replay.status.code, StatusCode::AlreadySettled);
+
+            RevokeTombstoneRecord replay_rev{kImmortalEntity, replay_seq, 999U, final_bucket + 1U,
+                                             post_now, RevokeReason::ExplicitCancel};
+            const auto rev_replay = sink.try_revoke(replay_rev, fence, post_now);
+            FE_CHECK_EQ(rev_replay.status.code, StatusCode::AlreadySettled);
+        }
+
+        // Skipping ahead to seq=10002 MUST fail PredecessorUnsettled; seq=10001 succeeds.
+        SinkFenceToken next_fence{};
+        next_fence.owner_node_id = 1U;
+        next_fence.owner_gen = last_owner_gen;
+        next_fence.bucket_id = final_bucket + 1U;
+        next_fence.permit_slot_id = 0U;
+        next_fence.permit_slot_gen = slot_gen;
+        FE_CHECK_EQ(
+            sink.try_execute(TaskRecord{kImmortalEntity, kTotalSteps + 2U, 888U, 0U,
+                                        final_bucket + 1U, ChannelKind::Immediate, 0U, {}},
+                             next_fence, post_now)
+                .status.code,
+            StatusCode::PredecessorUnsettled);
+        FE_CHECK(
+            sink.try_execute(TaskRecord{kImmortalEntity, kTotalSteps + 1U, 889U, 0U,
+                                        final_bucket + 1U, ChannelKind::Immediate, 0U, {}},
+                             next_fence, post_now)
+                .status.ok());
+        FE_CHECK_EQ(sink.query_settled_seq(kImmortalEntity), kTotalSteps + 1U);
+
+        // Bounded diagnostic outcome ring: even without GC advancing, outcomes_ never exceeds
+        // max_diagnostic_outcomes while settled_seq_ still rejects all historical replays.
+        InMemoryLinearizableSink bounded_sink(InMemoryLinearizableSinkConfig{1000LL, 250LL, 4U});
+        FE_CHECK(bounded_sink.try_claim_slot(0U, slot_gen, 1U).status.ok());
+        for (SeqNo s = 1U; s <= 12U; ++s) {
+            SinkFenceToken f{1U, make_epoch_gen(1U, 1U), 20U, 0U, slot_gen};
+            FE_CHECK(bounded_sink
+                         .try_execute(TaskRecord{701U, s, 70100U + s, 0U, 20U,
+                                                 ChannelKind::Immediate, 0U, {}},
+                                      f, 25000LL)
+                         .status.ok());
+        }
+        FE_CHECK_EQ(bounded_sink.settled_outcome_count(), 4U);
+        FE_CHECK_EQ(bounded_sink.query_settled_seq(701U), 12U);
+        FE_CHECK_EQ(
+            bounded_sink
+                .try_execute(TaskRecord{701U, 1U, 70101U, 0U, 20U, ChannelKind::Immediate, 0U, {}},
+                             SinkFenceToken{1U, make_epoch_gen(1U, 1U), 20U, 0U, slot_gen}, 25000LL)
+                .status.code,
+            StatusCode::AlreadySettled);
+    }
+
+    // 12c: Pure Horizon Annihilation, Strict Entity/Bucket Separation & Zero-Byte Retirement
+    {
+        StateField sf;
+        sf.set_confirmed_gc_watermark(50U);
+
+        // Replay stale slab containing every bucket-scoped past-horizon record type (<= 50).
+        FieldSlab stale = make_base_slab(2U, HorizonLane::Near, 1U, 5000LL);
+        stale.records.emplace_back(
+            TaskRecord{401U, 1U, 40101U, 99U, 40U, ChannelKind::Delayed, 7U, {0xAAU}});
+        stale.records.emplace_back(
+            RevokeTombstoneRecord{402U, 1U, 40201U, 45U, 5000LL, RevokeReason::ExplicitCancel});
+        stale.records.emplace_back(
+            OwnershipLeaseRecord{40U, 2U, make_epoch_gen(1U, 2U), {{401U, 5U}, {402U, 3U}}});
+        stale.records.emplace_back(
+            CoalesceWatermarkRecord{401U, 99U, 7U, 1U, 40101U, 40U});
+        FE_CHECK(sf.join_slab(stale).ok());
+
+        // ZERO state resurrection across every map in StateField!
+        FE_CHECK_EQ(sf.active_entity_count(), 0U);
+        FE_CHECK_EQ(sf.coalesce_watermark_count(), 0U);
+        FE_CHECK_EQ(sf.known_seq_count(), 0U);
+        FE_CHECK(sf.all_bucket_leases().empty());
+        FE_CHECK(sf.unsettled_tasks().empty());
+        FE_CHECK(sf.unsettled_revokes().empty());
+
+        // Active entity with hot-key watermark at witness_due_bucket=40 gets its watermark swept
+        // when W advances to 50 via enforce_gc_watermark without deleting the live cursor.
+        StateField sf_live;
+        FE_CHECK(sf_live.submit_task(
+                            TaskRecord{500U, 1U, 5001U, 77U, 40U, ChannelKind::Delayed, 3U, {}},
+                            1000LL)
+                     .ok());
+        FE_CHECK(sf_live.record_settlement(500U, 1U, 45000LL).ok());
+        FE_CHECK_EQ(sf_live.coalesce_watermark_count(), 1U);
+        sf_live.enforce_gc_watermark(50U);
+        FE_CHECK_EQ(sf_live.active_entity_count(), 1U);
+        FE_CHECK_EQ(sf_live.coalesce_watermark_count(), 0U);
+
+        // 100 ephemeral hot-key entities retire cleanly to minimal 64-byte header-only snapshot
+        // once closed + retirement TTL elapses.
+        StateFieldConfig bulk_cfg{};
+        bulk_cfg.entity_cursor_retire_ttl_ms = 5000LL;
+        StateField sf_bulk(bulk_cfg);
+        for (EntityId eid = 1U; eid <= 100U; ++eid) {
+            FE_CHECK(sf_bulk.submit_task(
+                                TaskRecord{eid, 1U, 10000U + eid, 55U, 40U, ChannelKind::Delayed,
+                                           1U, {1U}},
+                                1000LL)
+                         .ok());
+            FE_CHECK(sf_bulk.record_settlement(eid, 1U, 45000LL).ok());
+            FE_CHECK(sf_bulk.close_entity(eid, 45000LL).ok());
+        }
+        FE_CHECK_EQ(sf_bulk.active_entity_count(), 100U);
+        FE_CHECK_EQ(sf_bulk.coalesce_watermark_count(), 100U);
+        // Before TTL (49999): bucket-scoped watermarks sweep at W=50, cursors stay alive.
+        (void)sf_bulk.prune_settled_buckets(50U, 49999LL);
+        FE_CHECK_EQ(sf_bulk.coalesce_watermark_count(), 0U);
+        FE_CHECK_EQ(sf_bulk.active_entity_count(), 100U);
+        // At TTL (50000): all 100 closed cursors retire cleanly -> 64-byte header-only snapshot.
+        FE_CHECK_EQ(sf_bulk.prune_settled_buckets(50U, 50000LL), 100U);
+        FE_CHECK_EQ(sf_bulk.active_entity_count(), 0U);
+        FE_CHECK_EQ(sf_bulk.coalesce_watermark_count(), 0U);
+        FE_CHECK_EQ(sf_bulk.known_seq_count(), 0U);
+        auto empty_snap = sf_bulk.export_snapshot_slab(1U, HorizonLane::Near, 1U, 50000LL);
+        FE_CHECK(empty_snap.ok());
+        FE_CHECK(empty_snap.value.records.empty());
+        auto enc_empty = encode_slab(empty_snap.value);
+        FE_CHECK(enc_empty.ok());
+        FE_CHECK_EQ(enc_empty.value.size(), 64U);
+    }
+
+    // 12d: Lazy Coalesce P_W Homomorphism, Zero carrier_known_seq_ Leak & Leaderless Takeover
+    {
+        // 12d.1: Lazy coalesce P_W(X join Y) == P_W(X) join P_W(Y) across watermarks
+        FieldSlab sx = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        sx.records.emplace_back(
+            TaskRecord{701U, 1U, 7011U, 7U, 40U, ChannelKind::Delayed, 5U, {0x05U}});
+        FieldSlab sy = make_base_slab(2U, HorizonLane::Near, 1U, 1001LL);
+        sy.records.emplace_back(
+            TaskRecord{701U, 2U, 7012U, 7U, 60U, ChannelKind::Delayed, 2U, {0x02U}});
+        auto merged = join_slabs(sx, sy);
+        FE_CHECK(merged.ok());
+        // Zero eager task-to-revoke mutation in join_slabs
+        int merged_tasks = 0;
+        int merged_revs = 0;
+        for (const auto& rec : merged.value.records) {
+            if (std::holds_alternative<TaskRecord>(rec)) {
+                ++merged_tasks;
+            } else if (std::holds_alternative<RevokeTombstoneRecord>(rec)) {
+                ++merged_revs;
+            }
+        }
+        FE_CHECK_EQ(merged_tasks, 2);
+        FE_CHECK_EQ(merged_revs, 0);
+
+        for (const BucketId w : {BucketId{0U}, BucketId{30U}, BucketId{40U}, BucketId{50U},
+                                 BucketId{60U}}) {
+            StateField lhs;
+            lhs.set_confirmed_gc_watermark(w);
+            FE_CHECK(lhs.join_slab(merged.value).ok());
+
+            StateField rhs;
+            rhs.set_confirmed_gc_watermark(w);
+            FE_CHECK(rhs.join_slab(sx).ok());
+            FE_CHECK(rhs.join_slab(sy).ok());
+
+            auto snap_l = lhs.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+            auto snap_r = rhs.export_snapshot_slab(1U, HorizonLane::Near, 10U, 2000LL);
+            FE_CHECK(snap_l.ok() && snap_r.ok());
+            FE_CHECK(encode_checked(snap_l.value) == encode_checked(snap_r.value));
+            FE_CHECK_EQ(lhs.can_settle_execution(701U, 1U), rhs.can_settle_execution(701U, 1U));
+            FE_CHECK_EQ(lhs.can_settle_revocation(701U, 2U), rhs.can_settle_revocation(701U, 2U));
+        }
+
+        // 12d.2: Zero carrier_known_seq_ leak + erasure upon retirement
+        StateFieldConfig carrier_cfg{};
+        carrier_cfg.entity_cursor_retire_ttl_ms = 1000LL;
+        StateField sf_carrier(carrier_cfg);
+        FieldSlab carrier_slab = make_base_slab(1U, HorizonLane::Near, 1U, 1000LL);
+        carrier_slab.records.emplace_back(
+            OwnershipLeaseRecord{0U, kInvalidNodeId, 0ULL, {{801U, 1U}}});
+        carrier_slab.records.emplace_back(EntityCursorRecord{801U, 1U, true, 1000LL, 2000LL});
+        FE_CHECK(sf_carrier.join_slab(carrier_slab).ok());
+        FE_CHECK_EQ(sf_carrier.known_seq_count(), 1U);
+        FE_CHECK_EQ(sf_carrier.prune_settled_buckets(10U, 2000LL), 1U);
+        FE_CHECK_EQ(sf_carrier.known_seq_count(), 0U);
+        auto clean_snap = sf_carrier.export_snapshot_slab(1U, HorizonLane::Near, 2U, 2000LL);
+        FE_CHECK(clean_snap.ok());
+        FE_CHECK(clean_snap.value.records.empty());
+
+        // 12d.3: Leaderless late-arriving Fenced-peer lease + dead-fencer stale-ballot bump
+        InMemoryLinearizableSink sink;
+        const EpochGen dead_gen = make_epoch_gen(5ULL, 3U);
+        const SlotGen dead_slot_gen = make_slot_gen(5ULL, 3U);
+        FE_CHECK(sink.fence_bucket(101U, dead_gen).ok());
+        FE_CHECK(sink.try_claim_slot(1U, dead_slot_gen, 3U).status.ok());
+
+        // Survivor node 2 attempts with lower ballot (2, 2) -> StaleGeneration, observes dead_gen
+        const EpochGen stale_gen = make_epoch_gen(2ULL, 2U);
+        FE_CHECK_EQ(sink.fence_bucket(101U, stale_gen).code, StatusCode::StaleGeneration);
+        const EpochGen observed_gen = sink.query_bucket_gen(101U).value;
+        FE_CHECK_EQ(ballot_owner(observed_gen), 3U);
+        const EpochGen bumped_gen = next_ballot_above(observed_gen, 2U);
+        FE_CHECK(bumped_gen > observed_gen);
+        FE_CHECK(sink.fence_bucket(101U, bumped_gen).ok());
+
+        const SlotGen stale_sgen = make_slot_gen(2ULL, 2U);
+        const auto stale_claim = sink.try_claim_slot(1U, stale_sgen, 2U);
+        FE_CHECK_EQ(stale_claim.status.code, StatusCode::StaleGeneration);
+        FE_CHECK_EQ(ballot_owner(stale_claim.observed_slot_gen), 3U);
+        const SlotGen bumped_sgen = next_ballot_above(stale_claim.observed_slot_gen, 2U);
+        const auto ok_claim = sink.try_claim_slot(1U, bumped_sgen, 2U);
+        FE_CHECK(ok_claim.status.ok());
+
+        TaskRecord late_task{9101U, 1U, 99101U, 0U, 101U, ChannelKind::Immediate, 0U, {}};
+        SinkFenceToken tok{2U, bumped_gen, 101U, 1U, bumped_sgen};
+        const auto exec_res = sink.try_execute(late_task, tok, 105000LL);
+        FE_CHECK(exec_res.status.ok());
+        FE_CHECK_EQ(exec_res.terminal_outcome, TerminalOutcome::Executed);
+
+        // 12d.4: Observer bootstrap enforces capacity cap atomically & prunes retired cursors
+        SyncProtocolConfig obs_cfg{};
+        obs_cfg.local_node_id = 3U;
+        obs_cfg.local_boot_id = 33U;
+        obs_cfg.shared_hmac_key = test_hmac_key();
+        SyncCoordinator obs_sync(obs_cfg, /*start_as_observer=*/true);
+        StateField obs_sf(StateFieldConfig{1000LL, 250LL, 5000LL, /*max_active_entities=*/1U});
+        PermitField obs_pf(PermitFieldConfig{3U, 2U, 5000LL, {1U, 2U, 3U}});
+        ObserverBootstrapSnapshot snap{};
+        snap.verified_from_cluster_and_sink = true;
+        snap.observed_epoch_gen = make_epoch_gen(2U, 1U);
+        snap.observed_gc_watermark = 50U;
+        snap.permit_flux_ledger = obs_pf.snapshot_flux_records();
+        snap.unsettled_tasks.push_back(
+            TaskRecord{713U, 1U, 7131U, 0U, 80U, ChannelKind::Delayed, 0U, {}});
+        snap.unsettled_tasks.push_back(
+            TaskRecord{714U, 1U, 7141U, 0U, 80U, ChannelKind::Delayed, 0U, {}});
+        FE_CHECK_EQ(obs_sync.complete_observer_bootstrap(snap, obs_sf, obs_pf, 60000LL).code,
+                    StatusCode::FragmentBufferFull);
+        FE_CHECK_EQ(obs_sync.role_state(), NodeRoleState::ColdStartObserver);
+        FE_CHECK_EQ(obs_sf.active_entity_count(), 0U);
+    }
+
 }
 
 }  // namespace
@@ -3152,6 +5285,12 @@ int main() {
              test_stage3_round2_regressions);
     run_test("Group 9: Stage 3 final surgical regressions (P0 bound replay, seal rollback, P_W, continuity)",
              test_stage3_final_surgical_regressions);
+    run_test("Group 10: Stage 2.1 algebraic & seal foundations (N1, T2/B5, T3/N3, A6 + negative controls)",
+             test_stage2_1_algebraic_and_seal_foundations);
+    run_test("Group 11: Stage 2.2 persist-before-visible, single-bucket fencing & A1 verifier",
+             test_stage2_2_persist_fencing_and_outcome_verifier);
+    run_test("Group 12: Stage 2.3 Pure Field-Theory Convergence (33rd-task, O(1) sink, lazy coalesce, leaderless takeover)",
+             test_stage2_3_pure_field_theory_three_invariants);
 
     std::cout << "\nSummary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";
     return g_tests_failed == 0 ? 0 : 1;

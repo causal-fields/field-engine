@@ -1,0 +1,10 @@
+--- main a04a92afccbc8db0a8bb272d0ff53bcc5d735c6f
+cursor replay=before replay_ok=1 residents_after_gc=0 new_entity_accepted=1 FragmentBufferFull=0
+cursor replay=after replay_ok=1 residents_after_gc=1 new_entity_accepted=0 FragmentBufferFull=1
+recovery seq1_receipt=0 disk_accepted=0 disk_writable=0 disk_seq2_ready=0 observer_accepted=1 observer_writable=1 observer_pending=1 observer_seq2_ready=0
+recovery seq1_receipt=1 disk_accepted=1 disk_writable=1 disk_seq2_ready=1 observer_accepted=1 observer_writable=1 observer_pending=1 observer_seq2_ready=1
+--- fix 225301b711787d81f80f21261830c5f46acb423b
+cursor replay=before replay_ok=1 residents_after_gc=0 new_entity_accepted=1 FragmentBufferFull=0
+cursor replay=after replay_ok=1 residents_after_gc=0 new_entity_accepted=1 FragmentBufferFull=0
+recovery seq1_receipt=0 disk_accepted=0 disk_writable=0 disk_seq2_ready=0 observer_accepted=0 observer_writable=0 observer_pending=0 observer_seq2_ready=0
+recovery seq1_receipt=1 disk_accepted=1 disk_writable=1 disk_seq2_ready=1 observer_accepted=1 observer_writable=1 observer_pending=1 observer_seq2_ready=1

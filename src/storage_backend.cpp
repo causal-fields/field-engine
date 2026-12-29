@@ -739,6 +739,24 @@ Status SlabFileBackend::flush_and_sync() {
             has_durable_state_ = true;
         }
     }
+    for (const auto& path : pending_recovery_sync_paths_) {
+        const int fd = ::open(path.c_str(), O_RDWR);
+        if (fd < 0) {
+            return Status::Error(StatusCode::IoError);
+        }
+        const Status st = sync_file_fd(fd, config_.use_full_fsync);
+        ::close(fd);
+        if (!st.ok()) {
+            return st;
+        }
+    }
+    pending_recovery_sync_paths_.clear();
+    if (pending_dir_sync_) {
+        if (const Status dir_st = sync_dir_fd(data_dir_fd_); !dir_st.ok()) {
+            return dir_st;
+        }
+        pending_dir_sync_ = false;
+    }
     return Status::Ok();
 }
 
@@ -826,6 +844,8 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
     active_has_records_ = {false, false};
     lane_dirty_error_ = {false, false};
     sealed_segments_.clear();
+    pending_recovery_sync_paths_.clear();
+    pending_dir_sync_ = false;
     has_durable_state_ = false;
     dir_scanned_ = false;
 
@@ -965,7 +985,9 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
                 active_has_records_[idx] = file_has_records;
             } else {
                 std::size_t sealed_bytes = raw_res.value.size();
-                if (!file.is_sealed) {
+                if (file.is_sealed) {
+                    pending_recovery_sync_paths_.push_back(file.path);
+                } else {
                     // Promote any non-tail orphaned .active file cleanly to .slab with FSEL footer.
                     const std::string sealed_path =
                         join_path(config_.data_dir, format_segment_filename(lane, file.id, true));
@@ -1007,6 +1029,10 @@ Result<StorageRecoveryReport> SlabFileBackend::recover(
     }
     if (const Status st = recover_lane(far_files, HorizonLane::Far); !st.ok()) {
         return {report, st};
+    }
+
+    if (!near_files.empty() || !far_files.empty()) {
+        pending_dir_sync_ = true;
     }
 
     has_durable_state_ = (total_records_loaded > 0U);

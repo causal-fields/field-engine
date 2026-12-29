@@ -3,6 +3,7 @@
 #include <compare>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 
 namespace field_engine {
 
@@ -117,6 +118,8 @@ enum class StatusCode : uint8_t {
     FragmentBufferFull,
     IoError,
     NotImplemented,
+    BucketAlreadySealed,
+    BucketNotMature,
 };
 
 struct Status {
@@ -166,6 +169,91 @@ struct EntitySeqKeyHash {
     }
 };
 
+// 3D product-semilattice coordinate (entity_id, seq, due_bucket) so bucket-level
+// GC projection P_W commutes identically with semilattice join:
+//   P_W(X join Y) == P_W(X) join P_W(Y).
+struct StepBucketKey {
+    EntityId entity_id{0};
+    SeqNo seq{0};
+    BucketId due_bucket{0};
+
+    [[nodiscard]] constexpr auto operator<=>(const StepBucketKey&) const noexcept = default;
+};
+
+struct StepBucketKeyHash {
+    [[nodiscard]] constexpr std::size_t operator()(const StepBucketKey& key) const noexcept {
+        uint64_t h = key.entity_id ^ (key.seq * 0x9E3779B97F4A7C15ULL);
+        h ^= h >> 30U;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= key.due_bucket * 0x94D049BB133111EBULL;
+        h ^= h >> 27U;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31U;
+        return static_cast<std::size_t>(h);
+    }
+};
+
+[[nodiscard]] constexpr UtcMs saturating_add_utc_ms(UtcMs base, int64_t delta) noexcept {
+    if (delta > 0LL && base > std::numeric_limits<UtcMs>::max() - delta) {
+        return std::numeric_limits<UtcMs>::max();
+    }
+    if (delta < 0LL && base < std::numeric_limits<UtcMs>::min() - delta) {
+        return std::numeric_limits<UtcMs>::min();
+    }
+    return base + delta;
+}
+
+// 1-based bucket b spans [(b-1)*w, b*w), so bucket_end_utc_ms = b * w and
+// seal_ready_utc_ms = b * w + clock_skew_seal_ms.
+[[nodiscard]] constexpr bool is_bucket_sealed_at(BucketId bucket,
+                                                 UtcMs now_utc_ms,
+                                                 int64_t bucket_width_ms,
+                                                 int64_t clock_skew_seal_ms) noexcept {
+    if (bucket == 0ULL || bucket_width_ms <= 0LL) {
+        return false;
+    }
+    const uint64_t width = static_cast<uint64_t>(bucket_width_ms);
+    const uint64_t max_bucket_for_utc =
+        static_cast<uint64_t>(std::numeric_limits<UtcMs>::max()) / width;
+    if (bucket > max_bucket_for_utc) {
+        return false;
+    }
+    const UtcMs bucket_end_utc_ms = static_cast<UtcMs>(bucket * width);
+    if (clock_skew_seal_ms > 0LL &&
+        bucket_end_utc_ms > std::numeric_limits<UtcMs>::max() - clock_skew_seal_ms) {
+        return false;
+    }
+    const UtcMs seal_ready_utc_ms = saturating_add_utc_ms(bucket_end_utc_ms, clock_skew_seal_ms);
+    return now_utc_ms >= seal_ready_utc_ms;
+}
+
+// Highest 1-based bucket b such that is_bucket_sealed_at(b, now_utc_ms, ...) is true,
+// or 0 if no 1-based bucket is sealed at now_utc_ms.
+[[nodiscard]] constexpr BucketId sealed_bucket_at(UtcMs now_utc_ms,
+                                                  int64_t bucket_width_ms,
+                                                  int64_t clock_skew_seal_ms) noexcept {
+    if (bucket_width_ms <= 0LL) {
+        return 0ULL;
+    }
+    UtcMs effective_utc = now_utc_ms;
+    if (clock_skew_seal_ms > 0LL) {
+        if (now_utc_ms < std::numeric_limits<UtcMs>::min() + clock_skew_seal_ms) {
+            return 0ULL;
+        }
+        effective_utc = now_utc_ms - clock_skew_seal_ms;
+    } else if (clock_skew_seal_ms < 0LL) {
+        if (now_utc_ms > std::numeric_limits<UtcMs>::max() + clock_skew_seal_ms) {
+            effective_utc = std::numeric_limits<UtcMs>::max();
+        } else {
+            effective_utc = now_utc_ms - clock_skew_seal_ms;
+        }
+    }
+    if (effective_utc < bucket_width_ms) {
+        return 0ULL;
+    }
+    return static_cast<BucketId>(effective_utc / bucket_width_ms);
+}
+
 // Hot-key coalescing group key within an entity.
 struct CoalesceGroupKey {
     EntityId entity_id{0};
@@ -179,6 +267,30 @@ struct CoalesceGroupKeyHash {
         uint64_t h = key.entity_id ^ (key.coalescing_key * 0x9E3779B97F4A7C15ULL);
         h ^= h >> 30U;
         h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= h >> 27U;
+        h *= 0x94D049BB133111EBULL;
+        h ^= h >> 31U;
+        return static_cast<std::size_t>(h);
+    }
+};
+
+// 3D product-semilattice coordinate (entity_id, coalescing_key, witness_due_bucket)
+// so bucket-level GC projection P_W commutes identically with watermark join:
+//   P_W(X join Y) == P_W(X) join P_W(Y).
+struct CoalesceBucketKey {
+    EntityId entity_id{0};
+    CoalescingKey coalescing_key{0};
+    BucketId witness_due_bucket{0};
+
+    [[nodiscard]] constexpr auto operator<=>(const CoalesceBucketKey&) const noexcept = default;
+};
+
+struct CoalesceBucketKeyHash {
+    [[nodiscard]] constexpr std::size_t operator()(const CoalesceBucketKey& key) const noexcept {
+        uint64_t h = key.entity_id ^ (key.coalescing_key * 0x9E3779B97F4A7C15ULL);
+        h ^= h >> 30U;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= key.witness_due_bucket * 0x94D049BB133111EBULL;
         h ^= h >> 27U;
         h *= 0x94D049BB133111EBULL;
         h ^= h >> 31U;

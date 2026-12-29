@@ -34,6 +34,7 @@
 
 #include "field_engine/crypto_crc.hpp"
 #include "field_engine/field_slab.hpp"
+#include "field_engine/outcome_verifier.hpp"
 #include "field_engine/permit_field.hpp"
 #include "field_engine/sink_interface.hpp"
 #include "field_engine/state_field.hpp"
@@ -264,18 +265,15 @@ bool run_bench_1(bool small_scale) {
     }
     const double coal_submit_us = std::max(1.0, now_us() - coal_t0);
 
-    // Verify all superseded versions generated deterministic SupersededByCoalesce tombstones
-    // with revoked_at_utc_ms == 0, and settle them in strict causal order.
-    const auto coal_revokes_initial = coal_state.unsettled_revokes();
+    // Under lazy coalescing dominance, ingestion preserves raw tasks plus one watermark per
+    // coalescing group (zero eager task-to-revoke mutation), and settlement synthesizes
+    // deterministic SupersededByCoalesce tombstones with revoked_at_utc_ms == 0 in causal order.
     const uint64_t expected_superseded =
         static_cast<uint64_t>(coalesce_groups * (versions_per_group - 1U));
-    BENCH_CHECK(coal_revokes_initial.size() == expected_superseded,
-                "Expected exact count of SupersededByCoalesce tombstones");
-    for (const auto& rev : coal_revokes_initial) {
-        BENCH_CHECK(rev.reason == RevokeReason::SupersededByCoalesce &&
-                        rev.revoked_at_utc_ms == 0LL,
-                    "SupersededByCoalesce must have deterministic revoked_at_utc_ms == 0");
-    }
+    BENCH_CHECK(coal_state.unsettled_revokes().empty(),
+                "Lazy coalescing must not eagerly mutate tasks into revokes on ingestion");
+    BENCH_CHECK(coal_state.coalesce_watermark_count() == coalesce_groups,
+                "Expected one active coalesce watermark per coalescing group");
 
     const UtcMs settled_utc = base_utc + 2000LL;
     uint64_t settled_revokes = 0ULL;
@@ -289,6 +287,9 @@ bool run_bench_1(bool small_scale) {
             break;
         }
         for (const auto& rev : ready_revs) {
+            BENCH_CHECK(rev.reason == RevokeReason::SupersededByCoalesce &&
+                            rev.revoked_at_utc_ms == 0LL,
+                        "SupersededByCoalesce must have deterministic revoked_at_utc_ms == 0");
             const auto r = coal_sink.try_revoke(rev, fence, settled_utc);
             BENCH_CHECK(r.status.ok(), "coalesced revoke settlement failed");
             BENCH_CHECK(coal_state.record_settlement(rev.entity_id, rev.target_seq, settled_utc).ok(),
@@ -1225,6 +1226,108 @@ void append_expected_workload_keys(NodeId node_id,
     }
 }
 
+bool query_sink_settled_outcomes_tcp(const std::string& host_port,
+                                     std::vector<ObservedOutcome>& out) {
+    out.clear();
+    std::string line;
+    if (!send_sink_tcp_command(host_port, "SETTLED_OUTCOMES\n", line, 3000)) {
+        return false;
+    }
+    std::istringstream iss(line);
+    std::string status_tok;
+    std::size_t count = 0U;
+    if (!(iss >> status_tok >> count) || status_tok != "OK") {
+        return false;
+    }
+    std::string tok;
+    while (iss >> tok) {
+        // eid:seq:E|R:due_bucket:settled_at_utc_ms:settle_order:-|X|C
+        std::array<std::string, 7> parts{};
+        std::size_t start = 0U;
+        for (std::size_t p = 0U; p < parts.size(); ++p) {
+            const std::size_t colon = tok.find(':', start);
+            if ((colon == std::string::npos) != (p + 1U == parts.size())) {
+                return false;
+            }
+            parts[p] = tok.substr(start, colon == std::string::npos ? std::string::npos
+                                                                    : colon - start);
+            start = colon + 1U;
+        }
+        if (parts[2].size() != 1U || parts[6].size() != 1U) {
+            return false;
+        }
+        ObservedOutcome o{};
+        o.entity_id = std::strtoull(parts[0].c_str(), nullptr, 10);
+        o.seq = std::strtoull(parts[1].c_str(), nullptr, 10);
+        o.outcome = parts[2][0];
+        o.due_bucket = std::strtoull(parts[3].c_str(), nullptr, 10);
+        o.settled_at_utc_ms = std::strtoll(parts[4].c_str(), nullptr, 10);
+        o.settle_order = std::strtoull(parts[5].c_str(), nullptr, 10);
+        o.revoke_kind = parts[6][0];
+        out.push_back(o);
+    }
+    return out.size() == count;
+}
+
+bool query_sink_max_concurrent_tcp(const std::string& host_port, int64_t& max_active) {
+    std::string line;
+    if (!send_sink_tcp_command(host_port, "SINK_ACTIVITY\n", line, 2000)) {
+        return false;
+    }
+    std::istringstream iss(line);
+    std::string tok;
+    if (!(iss >> tok) || tok != "OK") {
+        return false;
+    }
+    while (iss >> tok) {
+        const std::string prefix = "max_concurrent_active=";
+        if (tok.rfind(prefix, 0U) == 0U) {
+            max_active = std::strtoll(tok.substr(prefix.size()).c_str(), nullptr, 10);
+            return true;
+        }
+    }
+    return false;
+}
+
+// Node defaults used by every Bench 4 scenario (no --bucket-ms / --c-max overrides).
+constexpr int64_t kBench4BucketMs = 250LL;
+constexpr int64_t kBench4SealMarginMs = kDefaultClockSkewSealMs;
+constexpr int64_t kBench4PermitCapacity = 16LL;
+
+// Independent per-key A1 judge: expectations come only from the workload CLI parameters.
+bool judge_a1_outcomes(const std::string& label,
+                       const std::vector<WorkloadSpec>& specs,
+                       bool got_outcomes,
+                       const std::vector<ObservedOutcome>& observed,
+                       bool got_activity,
+                       int64_t max_concurrent_active,
+                       OutcomeVerdict& verdict) {
+    BENCH_CHECK(got_outcomes, label + ": final post-stop SETTLED_OUTCOMES query failed");
+    BENCH_CHECK(got_activity, label + ": final post-stop SINK_ACTIVITY query failed");
+    std::map<OutcomeKey, char> expected;
+    for (const WorkloadSpec& s : specs) {
+        append_expected_outcomes(s, expected);
+    }
+    verdict = verify_settled_outcomes(expected, observed, kBench4BucketMs, kBench4SealMarginMs);
+    for (const std::string& e : verdict.first_errors) {
+        std::cerr << "  " << label << " A1: " << e << '\n';
+    }
+    BENCH_CHECK(verdict.missing_keys == 0U && verdict.unexpected_keys == 0U,
+                label + ": A1 settled key set differs from independent workload truth");
+    BENCH_CHECK(verdict.outcome_mismatches == 0U,
+                label + ": A1 outcome_mismatches=" + std::to_string(verdict.outcome_mismatches));
+    BENCH_CHECK(verdict.dual_outcomes == 0U, label + ": A1 dual terminal outcome");
+    BENCH_CHECK(verdict.causal_order_violations == 0U,
+                label + ": A1 execution or explicit revoke settled before a lower seq");
+    BENCH_CHECK(verdict.immature_executions == 0U,
+                label + ": A1 execution settled before its due bucket was sealed");
+    BENCH_CHECK(verdict.immature_revokes == 0U,
+                label + ": A1 explicit revoke settled before its due bucket was sealed");
+    BENCH_CHECK(max_concurrent_active >= 0 && max_concurrent_active <= kBench4PermitCapacity,
+                label + ": sink max_concurrent_active exceeds permit capacity");
+    return true;
+}
+
 bool wait_for_sink_total(const std::string& sink_addr,
                          int64_t expected_total,
                          int timeout_ms,
@@ -1329,6 +1432,10 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
         std::map<std::string, int64_t> final_stats;
         const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
+        std::vector<ObservedOutcome> final_outcomes;
+        const bool got_outcomes = query_sink_settled_outcomes_tcp(sink_addr, final_outcomes);
+        int64_t max_active = -1;
+        const bool got_activity = query_sink_max_concurrent_tcp(sink_addr, max_active);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1371,6 +1478,14 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         BENCH_CHECK(total_frag_tx > 0 && total_frag_rx > 0,
                     "4a: expected real MTU-1200 UDP fragmentation & reassembly");
         BENCH_CHECK(total_auth_fail == 0, "4a: unexpected HMAC auth failures");
+        const uint64_t tpn = static_cast<uint64_t>(tasks_per_node);
+        OutcomeVerdict a1{};
+        if (!judge_a1_outcomes("4a",
+                               {WorkloadSpec{1U, 0U, 6U, tpn, 20U}, WorkloadSpec{2U, 0U, 6U, tpn, 20U},
+                                WorkloadSpec{3U, 0U, 6U, tpn, 20U}},
+                               got_outcomes, final_outcomes, got_activity, max_active, a1)) {
+            return false;
+        }
 
         std::cout << "  4a_steady_state: unique_settled="
                   << final_stats.at("unique_settled") << "/" << expected_total
@@ -1380,7 +1495,9 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
                   << " converge_ms=" << converge_ms
                   << " frag_tx_slabs=" << total_frag_tx
                   << " frag_rx_frames=" << total_frag_rx
-                  << " dual_violations=0 auth_fail=0 -> PASS\n";
+                  << " dual_violations=0 auth_fail=0"
+                  << " a1_keys=" << a1.observed_keys << "/" << a1.expected_keys
+                  << " outcome_mismatches=0 max_concurrent_active=" << max_active << " -> PASS\n";
     }
 
     // ---- Scenario 4b: Real SIGKILL of SlabFileBackend node + disk crash recovery ----
@@ -1476,6 +1593,10 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
         std::map<std::string, int64_t> final_stats;
         const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
+        std::vector<ObservedOutcome> final_outcomes;
+        const bool got_outcomes = query_sink_settled_outcomes_tcp(sink_addr, final_outcomes);
+        int64_t max_active = -1;
+        const bool got_activity = query_sink_max_concurrent_tcp(sink_addr, max_active);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1506,13 +1627,23 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         BENCH_CHECK(final_stats.at("dual_outcome_violations") == 0, "4b: dual outcome violation");
         BENCH_CHECK(final_keys == expected_keys,
                     "4b: settled task key set mismatch after crash recovery");
+        const uint64_t tpn = static_cast<uint64_t>(tasks_per_node);
+        OutcomeVerdict a1{};
+        if (!judge_a1_outcomes("4b",
+                               {WorkloadSpec{1U, 0U, 6U, tpn, 15U}, WorkloadSpec{2U, 0U, 6U, tpn, 15U},
+                                WorkloadSpec{3U, 0U, 6U, tpn, 15U}},
+                               got_outcomes, final_outcomes, got_activity, max_active, a1)) {
+            return false;
+        }
 
         std::cout << "  4b_sigkill_disk_recovery: unique_settled="
                   << final_stats.at("unique_settled") << "/" << expected_total
                   << " dup_exec=0 dup_rev=0 keys_exact=1"
                   << " recovered_slabs=" << s3.at("recovered_slabs")
                   << " recovery_converge_ms=" << recovery_converge_ms
-                  << " dual_violations=0 -> PASS\n";
+                  << " dual_violations=0"
+                  << " a1_keys=" << a1.observed_keys << "/" << a1.expected_keys
+                  << " outcome_mismatches=0 max_concurrent_active=" << max_active << " -> PASS\n";
     }
 
     // ---- Scenario 4c: Real SIGKILL of InMemoryBackend node + Cold-Start Observer Guard + Packet Drop ----
@@ -1609,6 +1740,10 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
         std::map<std::string, int64_t> final_stats;
         const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
+        std::vector<ObservedOutcome> final_outcomes;
+        const bool got_outcomes = query_sink_settled_outcomes_tcp(sink_addr, final_outcomes);
+        int64_t max_active = -1;
+        const bool got_activity = query_sink_max_concurrent_tcp(sink_addr, max_active);
         sink_proc.stop_graceful();
 
         std::set<std::pair<EntityId, SeqNo>> expected_keys;
@@ -1653,6 +1788,14 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
         BENCH_CHECK(final_stats.at("dual_outcome_violations") == 0, "4c: dual outcome violation");
         BENCH_CHECK(final_keys == expected_keys,
                     "4c: settled task key set mismatch under drop + observer restart");
+        const uint64_t n12 = static_cast<uint64_t>(n12_tasks);
+        OutcomeVerdict a1{};
+        if (!judge_a1_outcomes("4c",
+                               {WorkloadSpec{1U, 0U, 6U, n12, 15U}, WorkloadSpec{2U, 0U, 6U, n12, 15U},
+                                WorkloadSpec{3U, 1U, 4U, static_cast<uint64_t>(n3_post_tasks), 15U}},
+                               got_outcomes, final_outcomes, got_activity, max_active, a1)) {
+            return false;
+        }
 
         std::cout << "  4c_sigkill_observer_drop15: unique_settled="
                   << final_stats.at("unique_settled") << "/" << expected_total
@@ -1663,7 +1806,9 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
                   << " observer_bootstrap_ms=" << s3.at("observer_bootstrap_ms")
                   << " udp_dropped_sim=" << total_dropped
                   << " converge_ms=" << converge_ms
-                  << " dual_violations=0 -> PASS\n";
+                  << " dual_violations=0"
+                  << " a1_keys=" << a1.observed_keys << "/" << a1.expected_keys
+                  << " outcome_mismatches=0 max_concurrent_active=" << max_active << " -> PASS\n";
     }
 
     std::cout << "BENCH_4_RESULT=PASS\n";
