@@ -1101,7 +1101,7 @@ bool send_sink_tcp_command(const std::string& host_port,
             return false;
         }
         pollfd pfd{fd, POLLIN, 0};
-        const int pr = ::poll(&pfd, 1U, static_cast<int>(std::min<int64_t>(rem, 500LL)));
+        const int pr = ::poll(&pfd, 1U, static_cast<int>(std::min<int64_t>(rem, int64_t{500})));
         if (pr < 0) {
             if (errno == EINTR) {
                 continue;
@@ -1213,7 +1213,7 @@ void append_expected_workload_keys(NodeId node_id,
                                    uint64_t entity_count,
                                    uint64_t task_count,
                                    std::set<std::pair<EntityId, SeqNo>>& expected) {
-    const uint64_t ec = std::max<uint64_t>(1ULL, entity_count);
+    const uint64_t ec = std::max<uint64_t>(uint64_t{1}, entity_count);
     std::unordered_map<EntityId, SeqNo> seq_map;
     for (uint64_t i = 0ULL; i < task_count; ++i) {
         const EntityId eid =
@@ -1772,6 +1772,8 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
                     "4c: ColdStartObserver must complete verified bootstrap from peers + sink");
         BENCH_CHECK(s3.at("observer_full_snapshot_verified") == 1,
                     "4c: ColdStartObserver must verify a full 7-item snapshot before exiting observer state");
+        BENCH_CHECK(s3.at("recovery_sync_req_tx") >= 1 && s3.at("recovery_sync_snap_rx") >= 1,
+                    "4c: ColdStartObserver must bootstrap via decoupled RecoverySyncReq/Snap");
         BENCH_CHECK(total_dropped > 0, "4c: expected simulated UDP packet drops > 0");
         BENCH_CHECK(final_stats.at("unique_executed") + final_stats.at("unique_revoked") ==
                         expected_total,
@@ -1802,13 +1804,149 @@ bool run_bench_4(const std::string& node_bin, bool small_scale) {
                   << " dup_exec=0 dup_rev=0 keys_exact=1"
                   << " observer_writes_blocked=" << s3.at("observer_writes_blocked")
                   << " full_snap_verified=" << s3.at("observer_full_snapshot_verified")
-                  << " partial_skipped=" << s3.at("observer_partial_slabs_skipped")
+                  << " rec_req=" << s3.at("recovery_sync_req_tx")
+                  << " rec_snap=" << s3.at("recovery_sync_snap_rx")
                   << " observer_bootstrap_ms=" << s3.at("observer_bootstrap_ms")
                   << " udp_dropped_sim=" << total_dropped
                   << " converge_ms=" << converge_ms
                   << " dual_violations=0"
                   << " a1_keys=" << a1.observed_keys << "/" << a1.expected_keys
                   << " outcome_mismatches=0 max_concurrent_active=" << max_active << " -> PASS\n";
+    }
+
+    // 4d: Stage 2.4 Contended Permit Hysteresis (C_max=1 and C_max=2), Compact Frontier Heartbeat,
+    //     On-Demand SlabPullReq under 15% UDP drop, and Online Leaderless Global GC Watermark.
+    for (const uint32_t c_max : std::array<uint32_t, 2>{1U, 2U}) {
+        ScopedTempDir dir("bench4d_c" + std::to_string(c_max));
+        const fs::path sink_ctrl = dir.path / "sink.ready";
+        ChildProcess sink_proc(spawn_process(
+            node_bin,
+            {"--mode", "sink", "--bind", "127.0.0.1:0", "--control-file", sink_ctrl.string()},
+            (dir.path / "sink.log").string()));
+        BENCH_CHECK(sink_proc.pid > 0, "4d: failed to spawn sink");
+
+        std::string ctrl_text;
+        BENCH_CHECK(wait_for_file(sink_ctrl, 5000, ctrl_text), "4d: sink not ready");
+        std::istringstream css(ctrl_text);
+        std::string ready_tok;
+        std::string sink_addr;
+        BENCH_CHECK((css >> ready_tok >> sink_addr) && ready_tok == "READY",
+                    "4d: invalid sink control file");
+
+        const uint16_t p1 = pick_free_udp_port();
+        const uint16_t p2 = pick_free_udp_port();
+        const uint16_t p3 = pick_free_udp_port();
+        const std::string ep1 = "127.0.0.1:" + std::to_string(p1);
+        const std::string ep2 = "127.0.0.1:" + std::to_string(p2);
+        const std::string ep3 = "127.0.0.1:" + std::to_string(p3);
+        const int64_t per_node = small_scale ? 18LL : 36LL;
+        const int64_t expected_total = per_node * 3LL;
+        const std::string cmax_str = std::to_string(c_max);
+
+        const int64_t t0 = now_mono_ms();
+        ChildProcess n1(spawn_process(
+            node_bin,
+            {"--mode", "node", "--node-id", "1", "--bind", ep1,
+             "--peer", "2:" + ep2, "--peer", "3:" + ep3,
+             "--sink", sink_addr, "--storage", (dir.path / "n1").string(),
+             "--mtu", "1200", "--c-max", cmax_str,
+             "--tasks", std::to_string(per_node), "--entities", "6", "--revoke-pct", "15",
+             "--drop-pct", "15", "--delay-ms", "350", "--duration-sec", "25",
+             "--bootstrap-initial", "--stats-out", (dir.path / "n1.stats").string()},
+            (dir.path / "n1.log").string()));
+        ChildProcess n2(spawn_process(
+            node_bin,
+            {"--mode", "node", "--node-id", "2", "--bind", ep2,
+             "--peer", "1:" + ep1, "--peer", "3:" + ep3,
+             "--sink", sink_addr, "--storage", (dir.path / "n2").string(),
+             "--mtu", "1200", "--c-max", cmax_str,
+             "--tasks", std::to_string(per_node), "--entities", "6", "--revoke-pct", "15",
+             "--drop-pct", "15", "--delay-ms", "350", "--duration-sec", "25",
+             "--bootstrap-initial", "--stats-out", (dir.path / "n2.stats").string()},
+            (dir.path / "n2.log").string()));
+        ChildProcess n3(spawn_process(
+            node_bin,
+            {"--mode", "node", "--node-id", "3", "--bind", ep3,
+             "--peer", "1:" + ep1, "--peer", "2:" + ep2,
+             "--sink", sink_addr, "--storage", (dir.path / "n3").string(),
+             "--mtu", "1200", "--c-max", cmax_str,
+             "--tasks", std::to_string(per_node), "--entities", "6", "--revoke-pct", "15",
+             "--drop-pct", "15", "--delay-ms", "350", "--duration-sec", "25",
+             "--bootstrap-initial", "--stats-out", (dir.path / "n3.stats").string()},
+            (dir.path / "n3.log").string()));
+
+        std::map<std::string, int64_t> pre_stop_stats;
+        const bool converged = wait_for_sink_total(sink_addr, expected_total, 20000, pre_stop_stats);
+        const int64_t converge_ms = now_mono_ms() - t0;
+        // Allow one 250ms GC tick after full settlement so online watermark advances cleanly.
+        ::usleep(600000);
+
+        n1.stop_graceful();
+        n2.stop_graceful();
+        n3.stop_graceful();
+
+        std::set<std::pair<EntityId, SeqNo>> final_keys;
+        const bool got_final_keys = query_sink_settled_keys_tcp(sink_addr, final_keys);
+        std::vector<ObservedOutcome> final_outcomes;
+        const bool got_outcomes = query_sink_settled_outcomes_tcp(sink_addr, final_outcomes);
+        int64_t max_active = -1;
+        const bool got_activity = query_sink_max_concurrent_tcp(sink_addr, max_active);
+        std::map<std::string, int64_t> final_stats;
+        const bool got_final_stats = query_sink_stats_tcp(sink_addr, final_stats);
+        sink_proc.stop_graceful();
+
+        std::set<std::pair<EntityId, SeqNo>> expected_keys;
+        append_expected_workload_keys(1U, 0ULL, 6ULL, static_cast<uint64_t>(per_node), expected_keys);
+        append_expected_workload_keys(2U, 0ULL, 6ULL, static_cast<uint64_t>(per_node), expected_keys);
+        append_expected_workload_keys(3U, 0ULL, 6ULL, static_cast<uint64_t>(per_node), expected_keys);
+
+        const auto s1 = parse_kv_file(dir.path / "n1.stats");
+        const auto s2 = parse_kv_file(dir.path / "n2.stats");
+        const auto s3 = parse_kv_file(dir.path / "n3.stats");
+        const int64_t hb_tx = s1.at("frontier_hb_tx") + s2.at("frontier_hb_tx") + s3.at("frontier_hb_tx");
+        const int64_t flux_tx = s1.at("permit_flux_tx") + s2.at("permit_flux_tx") + s3.at("permit_flux_tx");
+        const int64_t flux_rx = s1.at("permit_flux_rx") + s2.at("permit_flux_rx") + s3.at("permit_flux_rx");
+        const int64_t pull_tx = s1.at("slab_pull_req_tx") + s2.at("slab_pull_req_tx") + s3.at("slab_pull_req_tx");
+        const int64_t pull_resp = s1.at("slab_pull_resp_tx") + s2.at("slab_pull_resp_tx") + s3.at("slab_pull_resp_tx");
+        const int64_t gc_adv = s1.at("gc_watermarks_advanced") + s2.at("gc_watermarks_advanced") +
+                               s3.at("gc_watermarks_advanced");
+
+        BENCH_CHECK(converged, "4d: cluster did not converge under C_max contention + 15% drop");
+        BENCH_CHECK(got_final_keys && got_final_stats && has_required_sink_audit_keys(final_stats),
+                    "4d: post-stop sink audit query failed");
+        BENCH_CHECK(final_stats.at("unique_settled") == expected_total &&
+                        final_stats.at("duplicate_execution_successes") == 0 &&
+                        final_stats.at("duplicate_revoke_successes") == 0 &&
+                        final_stats.at("dual_outcome_violations") == 0 &&
+                        final_keys == expected_keys,
+                    "4d: exact settlement / zero-duplication invariant violated");
+        BENCH_CHECK(s1.at("local_executed") > 0 && s2.at("local_executed") > 0 &&
+                        s3.at("local_executed") > 0,
+                    "4d: permit starvation detected (all 3 nodes must execute tasks)");
+        BENCH_CHECK(hb_tx > 0 && flux_tx > 0 && flux_rx > 0,
+                    "4d: expected frontier heartbeats and permit flux handoffs > 0");
+        BENCH_CHECK(gc_adv > 0 && final_stats.at("gc_watermark") > 0,
+                    "4d: online leaderless global GC watermark must advance > 0");
+        BENCH_CHECK(got_activity && max_active <= static_cast<int64_t>(c_max),
+                    "4d: sink observed max_concurrent_active > C_max");
+
+        const uint64_t pn = static_cast<uint64_t>(per_node);
+        OutcomeVerdict a1{};
+        if (!judge_a1_outcomes("4d",
+                               {WorkloadSpec{1U, 0U, 6U, pn, 15U}, WorkloadSpec{2U, 0U, 6U, pn, 15U},
+                                WorkloadSpec{3U, 0U, 6U, pn, 15U}},
+                               got_outcomes, final_outcomes, got_activity, max_active, a1)) {
+            return false;
+        }
+        std::cout << "  4d_hysteresis_compact_sync_c" << c_max << ": unique_settled="
+                  << final_stats.at("unique_settled") << "/" << expected_total
+                  << " local_exec=[" << s1.at("local_executed") << "," << s2.at("local_executed")
+                  << "," << s3.at("local_executed") << "]"
+                  << " hb_tx=" << hb_tx << " flux_tx=" << flux_tx
+                  << " pull_tx=" << pull_tx << " pull_resp=" << pull_resp
+                  << " gc_wm=" << final_stats.at("gc_watermark") << " gc_adv=" << gc_adv
+                  << " max_active=" << max_active << "/" << c_max
+                  << " converge_ms=" << converge_ms << " -> PASS\n";
     }
 
     std::cout << "BENCH_4_RESULT=PASS\n";

@@ -385,7 +385,7 @@ Status SyncCoordinator::bootstrap_initial_cluster(BucketId initial_gc_watermark)
     if (role_state_ != NodeRoleState::ColdStartObserver) {
         return Status::Error(StatusCode::InvalidArgument);
     }
-    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(0ULL, config_.local_node_id));
+    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(uint64_t{0}, config_.local_node_id));
     confirmed_gc_watermark_ = std::max(confirmed_gc_watermark_, initial_gc_watermark);
     role_state_ = NodeRoleState::ActiveParticipant;
     return Status::Ok();
@@ -610,6 +610,19 @@ Status SyncCoordinator::complete_observer_bootstrap_impl(const ObserverBootstrap
                             surviving_viable_steps.end()) {
                         return Status::Error(StatusCode::ObserverColdStart);
                     }
+                }
+            }
+        }
+
+        // Refuse observer bootstrap if sink GC would prune ANY locally pre-existing unsettled
+        // step whose settlement cursor is absent from the merged snapshot and that has no
+        // surviving viable step above next_gc_wm — even when the entity has no higher surviving
+        // steps post-merge.
+        for (const auto& [eid, pruned_seqs] : pruned_unsettled_by_entity) {
+            for (const SeqNo pruned_seq : pruned_seqs) {
+                if (surviving_viable_steps.find(EntitySeqKey{eid, pruned_seq}) ==
+                    surviving_viable_steps.end()) {
+                    return Status::Error(StatusCode::ObserverColdStart);
                 }
             }
         }
@@ -855,6 +868,57 @@ Status SyncCoordinator::restore_recovered_state_impl(
                 }
             }
         }
+
+        // In a multi-node cluster, if sink GC would prune ANY local unsettled step whose
+        // settlement cursor is missing locally and that has no surviving viable step above
+        // next_gc_wm (e.g., settled offline by a peer while this node was crashed), refuse
+        // local activation and require ObserverColdStart sync so the node recovers
+        // authoritative peer cursors instead of reusing entity seq numbers.
+        bool has_uncovered_pruned_step = false;
+        for (const auto& [eid, pruned_seqs] : pruned_unsettled_by_entity) {
+            for (const SeqNo pruned_seq : pruned_seqs) {
+                if (surviving_viable_steps.find(EntitySeqKey{eid, pruned_seq}) ==
+                    surviving_viable_steps.end()) {
+                    has_uncovered_pruned_step = true;
+                    break;
+                }
+            }
+            if (has_uncovered_pruned_step) {
+                break;
+            }
+        }
+        if (has_uncovered_pruned_step) {
+            bool has_remote_peers = !peers_.empty();
+            if (!has_remote_peers) {
+                for (const NodeId member : cluster_members_) {
+                    if (member != config_.local_node_id && is_valid_ballot_node_id(member)) {
+                        has_remote_peers = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_remote_peers) {
+                for (const auto& lease : leases) {
+                    if (lease.owner_node_id != kInvalidNodeId &&
+                        lease.owner_node_id != config_.local_node_id) {
+                        has_remote_peers = true;
+                        break;
+                    }
+                }
+            }
+            if (!has_remote_peers) {
+                for (const auto& flux : fluxes) {
+                    if (flux.to_node_id != kInvalidNodeId &&
+                        flux.to_node_id != config_.local_node_id) {
+                        has_remote_peers = true;
+                        break;
+                    }
+                }
+            }
+            if (has_remote_peers) {
+                return Status::Error(StatusCode::ObserverColdStart);
+            }
+        }
     }
 
     if (const Status st = staged_state.finish_recovery_replay(now_utc_ms); !st.ok()) {
@@ -903,7 +967,7 @@ Status SyncCoordinator::restore_recovered_state_impl(
         }
     }
 
-    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(0ULL, config_.local_node_id));
+    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(uint64_t{0}, config_.local_node_id));
     role_state_ = NodeRoleState::ActiveParticipant;
     return Status::Ok();
 }
@@ -1001,14 +1065,60 @@ Status SyncCoordinator::absorb_slab_leases(const FieldSlab& slab) {
         }
     }
 
-    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(0ULL, config_.local_node_id));
+    local_epoch_gen_ = std::max(local_epoch_gen_, make_epoch_gen(uint64_t{0}, config_.local_node_id));
     return Status::Ok();
+}
+
+std::size_t estimate_slab_record_wire_bytes(const SlabRecord& rec) noexcept {
+    // Exact encoded sizes from FieldSlab wire format (5B record prefix + body):
+    //   TaskRecord: 5 + 53 + payload, RevokeTombstoneRecord: 5 + 60 = 65B,
+    //   EntityCursorRecord: 5 + 33 = 38B, CoalesceWatermarkRecord: 5 + 48 = 53B,
+    //   PermitFluxRecord: 5 + 36 = 41B, OwnershipLeaseRecord: 5 + 24 + 16*N.
+    if (const auto* t = std::get_if<TaskRecord>(&rec)) {
+        return 58U + t->payload.size();
+    }
+    if (std::holds_alternative<RevokeTombstoneRecord>(rec)) {
+        return 65U;
+    }
+    if (std::holds_alternative<EntityCursorRecord>(rec)) {
+        return 38U;
+    }
+    if (std::holds_alternative<CoalesceWatermarkRecord>(rec)) {
+        return 53U;
+    }
+    if (std::holds_alternative<PermitFluxRecord>(rec)) {
+        return 41U;
+    }
+    if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec)) {
+        return 29U + l->known_seq_vector.size() * 16U;
+    }
+    return 65U;
+}
+
+std::size_t SyncCoordinator::max_slab_wire_bytes() const noexcept {
+    if (config_.max_udp_payload_bytes == 0U ||
+        config_.reassembly_config.max_fragments_per_slab == 0U) {
+        return 0U;
+    }
+    const std::size_t max_frags = std::min<std::size_t>(
+        config_.reassembly_config.max_fragments_per_slab, std::numeric_limits<uint16_t>::max());
+    const std::size_t cap = std::min<std::size_t>(
+        config_.reassembly_config.max_total_buffered_bytes,
+        static_cast<std::size_t>(std::numeric_limits<uint32_t>::max()));
+    if (max_frags > cap / config_.max_udp_payload_bytes) {
+        return cap;
+    }
+    return max_frags * config_.max_udp_payload_bytes;
 }
 
 Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_durable_outbound(
     StorageBackend& storage,
     const FieldSlab& slab,
-    UdpMessageKind kind) {
+    UdpMessageKind kind,
+    bool* appended_out) {
+    if (appended_out != nullptr) {
+        *appended_out = false;
+    }
     if (!is_valid_ballot_node_id(config_.local_node_id) || config_.local_boot_id == 0ULL ||
         config_.max_udp_payload_bytes == 0U) {
         return {{}, Status::Error(StatusCode::InvalidArgument)};
@@ -1038,6 +1148,9 @@ Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_durable_outbo
     if (const Status append_st = storage.append_slab(slab); !append_st.ok()) {
         return {{}, append_st};
     }
+    if (appended_out != nullptr) {
+        *appended_out = true;
+    }
     if (const Status sync_st = storage.flush_and_sync(); !sync_st.ok()) {
         return {{}, sync_st};
     }
@@ -1046,44 +1159,640 @@ Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_durable_outbo
             Status::Ok()};
 }
 
+Result<std::vector<FieldSlab>> SyncCoordinator::build_mtu_bounded_fence_slabs(
+    std::span<const OwnershipLeaseRecord> confirmed_handoffs,
+    std::span<const PermitFluxRecord> confirmed_fluxes,
+    const StateField& state,
+    HorizonLane lane,
+    UtcMs created_utc_ms) const {
+    if (!is_valid_ballot_node_id(config_.local_node_id)) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    const std::size_t frag_budget = max_slab_wire_bytes();
+    const std::size_t max_frags = std::min<std::size_t>(
+        config_.reassembly_config.max_fragments_per_slab, std::numeric_limits<uint16_t>::max());
+    if (frag_budget < 64U || max_frags == 0U) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+
+    std::vector<SlabRecord> recs;
+    const auto known_vec = state.known_seq_vector();
+    if (!known_vec.empty() && !confirmed_handoffs.empty()) {
+        const std::size_t max_entries =
+            std::max<std::size_t>(1U, (frag_budget > 128U) ? ((frag_budget - 128U) / 16U) : 1U);
+        for (std::size_t off = 0U; off < known_vec.size(); off += max_entries) {
+            OwnershipLeaseRecord carrier{};
+            carrier.bucket_id = 0ULL;
+            carrier.owner_node_id = kInvalidNodeId;
+            carrier.epoch_gen = 0ULL;
+            const std::size_t end = std::min(known_vec.size(), off + max_entries);
+            carrier.known_seq_vector.assign(
+                known_vec.begin() + static_cast<std::ptrdiff_t>(off),
+                known_vec.begin() + static_cast<std::ptrdiff_t>(end));
+            recs.emplace_back(std::move(carrier));
+        }
+    }
+    for (const auto& h : confirmed_handoffs) {
+        OwnershipLeaseRecord lean = h;
+        lean.known_seq_vector.clear();
+        recs.emplace_back(std::move(lean));
+    }
+    for (const auto& f : confirmed_fluxes) {
+        recs.emplace_back(f);
+    }
+    if (recs.empty()) {
+        return {std::vector<FieldSlab>{}, Status::Ok()};
+    }
+
+    auto fits_budget = [&](const FieldSlab& s) -> bool {
+        auto enc = encode_slab(s);
+        if (!enc.ok()) return false;
+        const std::size_t frags =
+            (enc.value.size() + config_.max_udp_payload_bytes - 1U) / config_.max_udp_payload_bytes;
+        return enc.value.size() <= frag_budget && frags > 0U && frags <= max_frags;
+    };
+
+    auto make_empty_fence_slab = [&]() {
+        FieldSlab s{};
+        s.header.flags = 0U;
+        s.header.origin_node_id = config_.local_node_id;
+        s.header.lane_id = static_cast<uint8_t>(lane);
+        s.header.slab_seq = 1ULL;
+        s.header.created_utc_ms = created_utc_ms;
+        return s;
+    };
+
+    std::vector<FieldSlab> batches;
+    FieldSlab current = make_empty_fence_slab();
+    std::size_t est_bytes = 64U;
+
+    for (auto& rec : recs) {
+        const std::size_t rec_est = estimate_slab_record_wire_bytes(rec);
+        if (!current.records.empty() && est_bytes + rec_est > frag_budget) {
+            if (!fits_budget(current)) {
+                return {{}, Status::Error(StatusCode::InvalidArgument)};
+            }
+            batches.push_back(std::move(current));
+            current = make_empty_fence_slab();
+            est_bytes = 64U;
+        }
+        current.records.push_back(std::move(rec));
+        est_bytes += rec_est;
+        if (est_bytes > frag_budget) {
+            if (!fits_budget(current)) {
+                return {{}, Status::Error(StatusCode::InvalidArgument)};
+            }
+        }
+    }
+    if (!current.records.empty()) {
+        if (!fits_budget(current)) {
+            return {{}, Status::Error(StatusCode::InvalidArgument)};
+        }
+        batches.push_back(std::move(current));
+    }
+    return {std::move(batches), Status::Ok()};
+}
+
+std::array<uint8_t, kFrontierHeartbeatPayloadBytes> encode_frontier_heartbeat(
+    const FrontierHeartbeatPayload& p) noexcept {
+    std::array<uint8_t, kFrontierHeartbeatPayloadBytes> out{};
+    write_u64_le(out.data() + 0U, p.report_seq);
+    write_u64_le(out.data() + 8U, p.sealed_bucket);
+    write_u64_le(out.data() + 16U, p.min_unsettled_bucket);
+    write_u64_le(out.data() + 24U, p.latest_local_slab_seq);
+    write_u64_le(out.data() + 32U, p.confirmed_gc_watermark);
+    write_u64_le(out.data() + 40U, p.permit_demand_turn);
+    write_u32_le(out.data() + 48U, p.wanted_permits);
+    write_u32_le(out.data() + 52U, p.flags);
+    write_u64_le(out.data() + 56U, p.state_digest);
+    write_u32_le(out.data() + 64U, p.advertised_origin_id);
+    write_u64_le(out.data() + 68U, p.advertised_origin_boot_id);
+    write_u64_le(out.data() + 76U, p.advertised_contiguous_seq);
+    return out;
+}
+
+Result<FrontierHeartbeatPayload> decode_frontier_heartbeat(std::span<const uint8_t> b) noexcept {
+    if (b.size() != kFrontierHeartbeatPayloadBytes) {
+        return {{}, Status::Error(StatusCode::CorruptedFrame)};
+    }
+    return {FrontierHeartbeatPayload{
+                read_u64_le(b.data() + 0U), read_u64_le(b.data() + 8U),
+                read_u64_le(b.data() + 16U), read_u64_le(b.data() + 24U),
+                read_u64_le(b.data() + 32U), read_u64_le(b.data() + 40U),
+                read_u32_le(b.data() + 48U), read_u32_le(b.data() + 52U),
+                read_u64_le(b.data() + 56U), read_u32_le(b.data() + 64U),
+                read_u64_le(b.data() + 68U), read_u64_le(b.data() + 76U)},
+            Status::Ok()};
+}
+
+std::array<uint8_t, kSlabPullReqPayloadBytes> encode_slab_pull_req(
+    const SlabPullReqPayload& p) noexcept {
+    std::array<uint8_t, kSlabPullReqPayloadBytes> out{};
+    write_u32_le(out.data() + 0U, p.origin_node_id);
+    write_u32_le(out.data() + 4U, p.max_slabs);
+    write_u64_le(out.data() + 8U, p.from_slab_seq);
+    write_u64_le(out.data() + 16U, p.to_slab_seq);
+    write_u64_le(out.data() + 24U, p.origin_boot_id);
+    return out;
+}
+
+Result<SlabPullReqPayload> decode_slab_pull_req(std::span<const uint8_t> b) noexcept {
+    if (b.size() != kSlabPullReqPayloadBytes) {
+        return {{}, Status::Error(StatusCode::CorruptedFrame)};
+    }
+    const SlabPullReqPayload out{read_u32_le(b.data() + 0U), read_u32_le(b.data() + 4U),
+                                 read_u64_le(b.data() + 8U), read_u64_le(b.data() + 16U),
+                                 read_u64_le(b.data() + 24U)};
+    if (!is_valid_ballot_node_id(out.origin_node_id) || out.max_slabs == 0U ||
+        out.from_slab_seq == 0ULL ||
+        (out.to_slab_seq != 0ULL && out.to_slab_seq < out.from_slab_seq)) {
+        return {{}, Status::Error(StatusCode::CorruptedFrame)};
+    }
+    return {out, Status::Ok()};
+}
+
+std::array<uint8_t, kRecoverySyncReqPayloadBytes> encode_recovery_sync_req(
+    const RecoverySyncReqPayload& p) noexcept {
+    std::array<uint8_t, kRecoverySyncReqPayloadBytes> out{};
+    write_u64_le(out.data() + 0U, p.req_nonce);
+    write_u64_le(out.data() + 8U, p.known_gc_watermark);
+    write_u64_le(out.data() + 16U, p.requester_latest_slab_seq);
+    return out;
+}
+
+Result<RecoverySyncReqPayload> decode_recovery_sync_req(std::span<const uint8_t> b) noexcept {
+    if (b.size() != kRecoverySyncReqPayloadBytes) {
+        return {{}, Status::Error(StatusCode::CorruptedFrame)};
+    }
+    return {RecoverySyncReqPayload{read_u64_le(b.data() + 0U), read_u64_le(b.data() + 8U),
+                                   read_u64_le(b.data() + 16U)},
+            Status::Ok()};
+}
+
+Result<std::vector<uint8_t>> SyncCoordinator::prepare_control_frame(
+    UdpMessageKind kind, std::span<const uint8_t> payload) {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || config_.local_boot_id == 0ULL ||
+        config_.max_udp_payload_bytes == 0U || payload.size() > config_.max_udp_payload_bytes ||
+        (kind != UdpMessageKind::Heartbeat && kind != UdpMessageKind::ProbePing &&
+         kind != UdpMessageKind::ProbeAck && kind != UdpMessageKind::SlabPullReq &&
+         kind != UdpMessageKind::RecoverySyncReq)) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    if ((kind == UdpMessageKind::Heartbeat || kind == UdpMessageKind::SlabPullReq) &&
+        !can_participate_in_writes()) {
+        return {{}, Status::Error(StatusCode::ObserverColdStart)};
+    }
+    if (kind == UdpMessageKind::RecoverySyncReq &&
+        role_state_ != NodeRoleState::ColdStartObserver) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    UdpFrameHeader hdr{kUdpFrameMagic, kUdpProtocolVersion, static_cast<uint8_t>(kind), 0U,
+                       config_.local_node_id, static_cast<uint32_t>(payload.size()),
+                       config_.local_boot_id, next_packet_seq_++, local_epoch_gen_,
+                       0ULL, 0U, 1U, static_cast<uint32_t>(payload.size()), {}};
+    std::vector<uint8_t> frame(kUdpHeaderBytes + payload.size());
+    serialize_udp_header(hdr, frame.data());
+    if (!payload.empty()) std::memcpy(frame.data() + kUdpHeaderBytes, payload.data(), payload.size());
+    const HmacSha256Tag tag = hmac_sha256(config_.shared_hmac_key, frame);
+    std::memcpy(frame.data() + kUdpHmacOffset, tag.data(), tag.size());
+    return {std::move(frame), Status::Ok()};
+}
+
+Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_read_only_slab_frames(
+    const FieldSlab& slab, UdpMessageKind kind, uint64_t relayed_origin_boot_id) {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || config_.local_boot_id == 0ULL ||
+        config_.max_udp_payload_bytes == 0U ||
+        (kind != UdpMessageKind::SlabChunk && kind != UdpMessageKind::RecoverySyncSnap)) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    if (!can_participate_in_writes()) return {{}, Status::Error(StatusCode::ObserverColdStart)};
+    auto encoded_res = encode_slab(slab);
+    if (!encoded_res.ok()) return {{}, encoded_res.status};
+    const auto& encoded = encoded_res.value;
+    const std::size_t max_chunk = config_.max_udp_payload_bytes;
+    const std::size_t frag_count_sz = (encoded.size() + max_chunk - 1U) / max_chunk;
+    if (encoded.size() > std::numeric_limits<uint32_t>::max() || frag_count_sz == 0U ||
+        frag_count_sz > std::numeric_limits<uint16_t>::max() ||
+        frag_count_sz > config_.reassembly_config.max_fragments_per_slab) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    const bool stamp_relayed_boot =
+        (relayed_origin_boot_id != 0ULL && slab.header.origin_node_id != config_.local_node_id);
+    return {frame_encoded_slab(
+                encoded, static_cast<uint16_t>(frag_count_sz), kind,
+                stamp_relayed_boot ? kUdpFrameFlagRelayedOriginBootId : 0U,
+                stamp_relayed_boot ? relayed_origin_boot_id : 0ULL),
+            Status::Ok()};
+}
+
+Result<std::vector<std::vector<uint8_t>>> SyncCoordinator::prepare_chunked_recovery_frames(
+    const FieldSlab& full_snapshot_slab) {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || config_.local_boot_id == 0ULL ||
+        config_.max_udp_payload_bytes == 0U) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    if (!can_participate_in_writes()) return {{}, Status::Error(StatusCode::ObserverColdStart)};
+
+    const std::size_t max_frags = std::min<std::size_t>(
+        config_.reassembly_config.max_fragments_per_slab, std::numeric_limits<uint16_t>::max());
+    const std::size_t frag_budget = max_slab_wire_bytes();
+    if (frag_budget < 64U || max_frags == 0U) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+
+    // Strictly monotonic per-sender batch timestamp binds every chunk in a single recovery round.
+    UtcMs batch_utc_ms = std::max<UtcMs>(full_snapshot_slab.header.created_utc_ms,
+                                         last_recovery_batch_utc_ms_ + static_cast<UtcMs>(1));
+    if (batch_utc_ms <= 0LL) {
+        batch_utc_ms = 1LL;
+    }
+    last_recovery_batch_utc_ms_ = batch_utc_ms;
+
+    auto fits_budget = [&](const FieldSlab& s) -> Result<std::vector<uint8_t>> {
+        auto enc = encode_slab(s);
+        if (!enc.ok()) return enc;
+        const std::size_t frags =
+            (enc.value.size() + config_.max_udp_payload_bytes - 1U) / config_.max_udp_payload_bytes;
+        if (enc.value.size() > frag_budget || frags == 0U || frags > max_frags) {
+            return {{}, Status::Error(StatusCode::InvalidArgument)};
+        }
+        return enc;
+    };
+
+    // Fast path: whole snapshot fits in a single RecoverySyncSnap slab.
+    FieldSlab single_snap = full_snapshot_slab;
+    single_snap.header.created_utc_ms = batch_utc_ms;
+    single_snap.header.flags = kSlabFlagFullStateSnapshot;
+    if (auto single_enc = fits_budget(single_snap); single_enc.ok()) {
+        const uint16_t fcnt = static_cast<uint16_t>(
+            (single_enc.value.size() + config_.max_udp_payload_bytes - 1U) /
+            config_.max_udp_payload_bytes);
+        return {frame_encoded_slab(single_enc.value, fcnt, UdpMessageKind::RecoverySyncSnap),
+                Status::Ok()};
+    }
+
+    // Split into bounded indexed prefix SlabChunk slabs (non-permit records) + final
+    // RecoverySyncSnap carrying all PermitFluxRecords and any trailing non-permit records.
+    std::vector<SlabRecord> permit_recs;
+    std::vector<SlabRecord> data_recs;
+    data_recs.reserve(full_snapshot_slab.records.size());
+    for (const auto& rec : full_snapshot_slab.records) {
+        if (std::holds_alternative<PermitFluxRecord>(rec)) {
+            permit_recs.push_back(rec);
+        } else if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec);
+                   l != nullptr && l->owner_node_id == kInvalidNodeId &&
+                   !l->known_seq_vector.empty()) {
+            const std::size_t max_entries =
+                std::max<std::size_t>(1U, (frag_budget > 128U) ? ((frag_budget - 128U) / 16U) : 1U);
+            for (std::size_t off = 0U; off < l->known_seq_vector.size(); off += max_entries) {
+                OwnershipLeaseRecord part = *l;
+                const std::size_t end = std::min(l->known_seq_vector.size(), off + max_entries);
+                part.known_seq_vector.assign(
+                    l->known_seq_vector.begin() + static_cast<std::ptrdiff_t>(off),
+                    l->known_seq_vector.begin() + static_cast<std::ptrdiff_t>(end));
+                data_recs.emplace_back(std::move(part));
+            }
+        } else {
+            data_recs.push_back(rec);
+        }
+    }
+
+    FieldSlab final_slab{};
+    final_slab.header = full_snapshot_slab.header;
+    final_slab.header.created_utc_ms = batch_utc_ms;
+    final_slab.records = std::move(permit_recs);
+    if (!fits_budget(final_slab).ok()) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+
+    std::vector<FieldSlab> prefix_slabs;
+    FieldSlab current_prefix{};
+    current_prefix.header = full_snapshot_slab.header;
+    current_prefix.header.created_utc_ms = batch_utc_ms;
+    current_prefix.header.slab_seq = 0ULL;
+    std::size_t est_bytes = 64U;
+
+    for (auto& rec : data_recs) {
+        const std::size_t rec_est = estimate_slab_record_wire_bytes(rec);
+        if (!current_prefix.records.empty() && est_bytes + rec_est > frag_budget) {
+            if (!fits_budget(current_prefix).ok()) {
+                return {{}, Status::Error(StatusCode::InvalidArgument)};
+            }
+            prefix_slabs.push_back(std::move(current_prefix));
+            current_prefix = FieldSlab{};
+            current_prefix.header = full_snapshot_slab.header;
+            current_prefix.header.created_utc_ms = batch_utc_ms;
+            current_prefix.header.slab_seq = 0ULL;
+            est_bytes = 64U;
+        }
+        current_prefix.records.push_back(std::move(rec));
+        est_bytes += rec_est;
+        if (est_bytes > frag_budget) {
+            if (!fits_budget(current_prefix).ok()) {
+                return {{}, Status::Error(StatusCode::InvalidArgument)};
+            }
+        }
+    }
+
+    if (!current_prefix.records.empty()) {
+        FieldSlab trial_final = final_slab;
+        for (const auto& rec : current_prefix.records) {
+            trial_final.records.push_back(rec);
+        }
+        if (fits_budget(trial_final).ok()) {
+            final_slab = std::move(trial_final);
+        } else {
+            if (!fits_budget(current_prefix).ok()) {
+                return {{}, Status::Error(StatusCode::InvalidArgument)};
+            }
+            prefix_slabs.push_back(std::move(current_prefix));
+        }
+    }
+
+    if (prefix_slabs.size() > kMaxRecoveryPrefixChunks) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+
+    const uint32_t prefix_count = static_cast<uint32_t>(prefix_slabs.size());
+    const uint32_t total_chunks = prefix_count + 1U;
+    const bool extended = (prefix_count > 0x0FFFU);
+    const uint16_t count_bits =
+        static_cast<uint16_t>((prefix_count & 0x0FFFU) << kSlabChunkCountShift);
+    const uint16_t ext_bit = extended ? kSlabFlagExtendedChunkCount : 0U;
+
+    std::vector<std::vector<uint8_t>> all_frames;
+    for (uint32_t idx = 0U; idx < prefix_count; ++idx) {
+        auto& ps = prefix_slabs[idx];
+        ps.header.created_utc_ms = batch_utc_ms;
+        ps.header.slab_seq =
+            (static_cast<uint64_t>(total_chunks) << 32U) | static_cast<uint64_t>(idx);
+        ps.header.flags = static_cast<uint16_t>(kSlabFlagRecoveryPrefixChunk | ext_bit | count_bits);
+        auto pf = prepare_read_only_slab_frames(ps, UdpMessageKind::SlabChunk);
+        if (!pf.ok()) return {{}, pf.status};
+        for (auto& d : pf.value) all_frames.push_back(std::move(d));
+    }
+    final_slab.header.created_utc_ms = batch_utc_ms;
+    final_slab.header.flags = prefix_slabs.empty()
+        ? kSlabFlagFullStateSnapshot
+        : static_cast<uint16_t>(kSlabFlagFullStateSnapshot | kSlabFlagChunkedSnapshot |
+                                ext_bit | count_bits);
+    auto ff = prepare_read_only_slab_frames(final_slab, UdpMessageKind::RecoverySyncSnap);
+    if (!ff.ok()) return {{}, ff.status};
+    for (auto& d : ff.value) all_frames.push_back(std::move(d));
+    return {std::move(all_frames), Status::Ok()};
+}
+
+ChunkedRecoveryAssembly::ChunkedRecoveryAssembly(StateFieldConfig state_cfg)
+    : state_cfg_(state_cfg), assembled_state_(state_cfg) {}
+
+void ChunkedRecoveryAssembly::reset() {
+    origin_node_id_ = kInvalidNodeId;
+    batch_utc_ms_ = 0LL;
+    total_chunks_ = 0U;
+    received_count_ = 0U;
+    expected_prefix_mod_ = 0U;
+    received_idx_.clear();
+    assembled_state_ = StateField(state_cfg_);
+    permits_.clear();
+    final_slab_seq_ = 0ULL;
+    has_batch_ = false;
+    extended_batch_ = false;
+    final_received_ = false;
+    complete_ = false;
+}
+
+Status ChunkedRecoveryAssembly::feed_chunk(const FieldSlab& chunk) {
+    if (!is_valid_ballot_node_id(chunk.header.origin_node_id)) {
+        return Status::Error(StatusCode::InvalidArgument);
+    }
+    const uint16_t flags = chunk.header.flags;
+    const bool is_prefix = (flags & kSlabFlagRecoveryPrefixChunk) != 0U;
+    const bool is_final = (flags & kSlabFlagFullStateSnapshot) != 0U;
+    const bool is_chunked = (flags & kSlabFlagChunkedSnapshot) != 0U;
+    const bool is_extended = (flags & kSlabFlagExtendedChunkCount) != 0U;
+    const uint32_t low_prefix_count =
+        static_cast<uint32_t>(flags >> kSlabChunkCountShift);
+
+    if (is_prefix == is_final) {
+        return Status::Error(StatusCode::InvalidArgument);
+    }
+
+    // Single-chunk snapshot completes in one step.
+    if (is_final && !is_chunked) {
+        if (has_batch_ && chunk.header.origin_node_id == origin_node_id_ &&
+            chunk.header.created_utc_ms < batch_utc_ms_) {
+            return Status::Ok();
+        }
+        reset();
+        const Status jst = assembled_state_.join_slab_for_recovery(chunk);
+        if (!jst.ok()) {
+            reset();
+            return jst;
+        }
+        for (const auto& rec : chunk.records) {
+            if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                permits_.push_back(*pf);
+            }
+        }
+        origin_node_id_ = chunk.header.origin_node_id;
+        batch_utc_ms_ = chunk.header.created_utc_ms;
+        total_chunks_ = 1U;
+        received_idx_.assign(1U, true);
+        received_count_ = 1U;
+        final_slab_seq_ = chunk.header.slab_seq;
+        has_batch_ = true;
+        final_received_ = true;
+        complete_ = true;
+        return Status::Ok();
+    }
+
+    uint32_t decoded_total = 0U;
+    uint32_t chunk_index = 0U;
+    if (is_prefix) {
+        decoded_total = static_cast<uint32_t>(chunk.header.slab_seq >> 32U);
+        chunk_index = static_cast<uint32_t>(chunk.header.slab_seq & 0xFFFFFFFFULL);
+        if (decoded_total < 2U || decoded_total > kMaxRecoveryChunks ||
+            chunk_index >= decoded_total - 1U) {
+            return Status::Error(StatusCode::CorruptedFrame);
+        }
+        const uint32_t pcnt = decoded_total - 1U;
+        if ((pcnt & 0x0FFFU) != low_prefix_count || (pcnt > 0x0FFFU) != is_extended) {
+            return Status::Error(StatusCode::CorruptedFrame);
+        }
+    } else {
+        if (!is_extended) {
+            if (low_prefix_count == 0U) {
+                return Status::Error(StatusCode::CorruptedFrame);
+            }
+            decoded_total = low_prefix_count + 1U;
+            chunk_index = low_prefix_count;
+        }
+    }
+
+    const bool same_batch =
+        has_batch_ && chunk.header.origin_node_id == origin_node_id_ &&
+        chunk.header.created_utc_ms == batch_utc_ms_;
+    if (has_batch_ && !same_batch) {
+        if (chunk.header.origin_node_id == origin_node_id_ &&
+            chunk.header.created_utc_ms < batch_utc_ms_) {
+            // Stale batch from same origin: drop without touching active assembly.
+            return Status::Ok();
+        }
+        reset();
+    }
+
+    if (!has_batch_) {
+        origin_node_id_ = chunk.header.origin_node_id;
+        batch_utc_ms_ = chunk.header.created_utc_ms;
+        extended_batch_ = is_extended;
+        expected_prefix_mod_ = low_prefix_count;
+        has_batch_ = true;
+        if (decoded_total > 0U) {
+            total_chunks_ = decoded_total;
+            received_idx_.assign(total_chunks_, false);
+        }
+    } else {
+        if (extended_batch_ != is_extended || expected_prefix_mod_ != low_prefix_count) {
+            return Status::Error(StatusCode::CorruptedFrame);
+        }
+        if (decoded_total > 0U) {
+            if (total_chunks_ == 0U) {
+                total_chunks_ = decoded_total;
+                received_idx_.assign(total_chunks_, false);
+                if (final_received_) {
+                    received_idx_[total_chunks_ - 1U] = true;
+                }
+            } else if (total_chunks_ != decoded_total) {
+                return Status::Error(StatusCode::CorruptedFrame);
+            }
+        }
+    }
+
+    if (is_final) {
+        if (final_received_) {
+            return Status::Ok();
+        }
+        const Status jst = assembled_state_.join_slab_for_recovery(chunk);
+        if (!jst.ok()) {
+            return jst;
+        }
+        permits_.clear();
+        for (const auto& rec : chunk.records) {
+            if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                permits_.push_back(*pf);
+            }
+        }
+        final_slab_seq_ = chunk.header.slab_seq;
+        final_received_ = true;
+        if (total_chunks_ > 0U) {
+            received_idx_[total_chunks_ - 1U] = true;
+        }
+        ++received_count_;
+    } else {
+        if (received_idx_[chunk_index]) {
+            return Status::Ok();
+        }
+        const Status jst = assembled_state_.join_slab_for_recovery(chunk);
+        if (!jst.ok()) {
+            return jst;
+        }
+        received_idx_[chunk_index] = true;
+        ++received_count_;
+    }
+
+    if (total_chunks_ > 0U && final_received_ && received_count_ == total_chunks_) {
+        complete_ = true;
+    }
+    return Status::Ok();
+}
+
+Result<ObserverBootstrapSnapshot> ChunkedRecoveryAssembly::build_bootstrap_snapshot(
+    BucketId sink_gc_watermark) const {
+    if (!complete_) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    auto exported_res =
+        assembled_state_.export_snapshot_slab(origin_node_id_, HorizonLane::Near,
+                                              final_slab_seq_, batch_utc_ms_);
+    if (!exported_res.ok()) {
+        return {{}, exported_res.status};
+    }
+    const FieldSlab& exported = exported_res.value;
+    ObserverBootstrapSnapshot snap{};
+    EpochGen max_gen = 0ULL;
+    for (const auto& rec : exported.records) {
+        if (const auto* t = std::get_if<TaskRecord>(&rec)) {
+            if (sink_gc_watermark > 0ULL && t->due_bucket <= sink_gc_watermark) continue;
+            snap.unsettled_tasks.push_back(*t);
+        } else if (const auto* r = std::get_if<RevokeTombstoneRecord>(&rec)) {
+            if (sink_gc_watermark > 0ULL && r->target_due_bucket <= sink_gc_watermark) continue;
+            snap.unsettled_revokes.push_back(*r);
+        } else if (const auto* w = std::get_if<CoalesceWatermarkRecord>(&rec)) {
+            if (sink_gc_watermark > 0ULL && w->witness_due_bucket <= sink_gc_watermark) continue;
+            snap.active_coalesce_watermarks.push_back(*w);
+        } else if (const auto* c = std::get_if<EntityCursorRecord>(&rec)) {
+            snap.active_cursors.push_back(*c);
+        } else if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec)) {
+            if (l->owner_node_id != kInvalidNodeId) {
+                if (sink_gc_watermark > 0ULL && l->bucket_id <= sink_gc_watermark) continue;
+                snap.bucket_leases.push_back(*l);
+                if (l->epoch_gen > max_gen) max_gen = l->epoch_gen;
+            }
+        }
+    }
+    snap.known_seq_vector = assembled_state_.known_seq_vector();
+    snap.permit_flux_ledger = permits_;
+    snap.observed_gc_watermark = sink_gc_watermark;
+    snap.observed_epoch_gen = max_gen;
+    snap.verified_from_cluster_and_sink = true;
+    return {std::move(snap), Status::Ok()};
+}
+
+Result<FieldSlab> ChunkedRecoveryAssembly::export_assembled_snapshot(
+    HorizonLane lane,
+    UtcMs now_utc_ms) const {
+    if (!complete_) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    auto snap_res =
+        assembled_state_.export_snapshot_slab(origin_node_id_, lane, final_slab_seq_, now_utc_ms);
+    if (!snap_res.ok()) {
+        return {{}, snap_res.status};
+    }
+    FieldSlab snap = std::move(snap_res.value);
+    snap.header.flags = kSlabFlagFullStateSnapshot;
+    for (const auto& pf : permits_) {
+        snap.records.emplace_back(pf);
+    }
+    return {std::move(snap), Status::Ok()};
+}
+
 std::vector<std::vector<uint8_t>> SyncCoordinator::frame_encoded_slab(
     const std::vector<uint8_t>& encoded,
     uint16_t frag_count,
-    UdpMessageKind kind) {
+    UdpMessageKind kind,
+    uint8_t header_flags,
+    uint64_t header_meta_override) {
     const std::size_t max_chunk = config_.max_udp_payload_bytes;
     const uint64_t slab_id = next_slab_id_++;
+    const uint64_t header_meta =
+        (header_meta_override != 0ULL) ? header_meta_override : local_epoch_gen_;
     std::vector<std::vector<uint8_t>> datagrams;
     datagrams.reserve(frag_count);
-
     for (uint16_t frag_idx = 0U; frag_idx < frag_count; ++frag_idx) {
         const std::size_t offset = static_cast<std::size_t>(frag_idx) * max_chunk;
         const std::size_t chunk_len = std::min(max_chunk, encoded.size() - offset);
-
-        UdpFrameHeader hdr{};
-        hdr.magic = kUdpFrameMagic;
-        hdr.version = kUdpProtocolVersion;
-        hdr.kind = static_cast<uint8_t>(kind);
-        hdr.flags = 0U;
-        hdr.sender_node_id = config_.local_node_id;
-        hdr.payload_bytes = static_cast<uint32_t>(chunk_len);
-        hdr.sender_boot_id = config_.local_boot_id;
-        hdr.packet_seq = next_packet_seq_++;
-        hdr.sender_epoch_gen = local_epoch_gen_;
-        hdr.slab_id = slab_id;
-        hdr.frag_idx = frag_idx;
-        hdr.frag_count = frag_count;
-        hdr.total_payload_len = static_cast<uint32_t>(encoded.size());
-        hdr.hmac_sha256.fill(0U);
-
+        UdpFrameHeader hdr{kUdpFrameMagic, kUdpProtocolVersion, static_cast<uint8_t>(kind),
+                           header_flags, config_.local_node_id, static_cast<uint32_t>(chunk_len),
+                           config_.local_boot_id, next_packet_seq_++, header_meta,
+                           slab_id, frag_idx, frag_count, static_cast<uint32_t>(encoded.size()), {}};
         std::vector<uint8_t> frame(kUdpHeaderBytes + chunk_len);
         serialize_udp_header(hdr, frame.data());
         std::memcpy(frame.data() + kUdpHeaderBytes, encoded.data() + offset, chunk_len);
-
         const HmacSha256Tag tag = hmac_sha256(config_.shared_hmac_key, frame);
         std::memcpy(frame.data() + kUdpHmacOffset, tag.data(), tag.size());
         datagrams.push_back(std::move(frame));
     }
-
     return datagrams;
 }
 
@@ -1103,7 +1812,7 @@ Result<DecodedUdpFrame> SyncCoordinator::verify_and_decode_inbound(
     if (hdr.magic != kUdpFrameMagic || hdr.version != kUdpProtocolVersion ||
         !is_valid_ballot_node_id(hdr.sender_node_id) ||
         hdr.kind < static_cast<uint8_t>(UdpMessageKind::Heartbeat) ||
-        hdr.kind > static_cast<uint8_t>(UdpMessageKind::PermitFluxTransfer)) {
+        hdr.kind > static_cast<uint8_t>(UdpMessageKind::RecoverySyncSnap)) {
         return {{}, Status::Error(StatusCode::CorruptedFrame)};
     }
 
@@ -1169,6 +1878,12 @@ Result<DecodedUdpFrame> SyncCoordinator::verify_and_decode_inbound(
     return {std::move(decoded), Status::Ok()};
 }
 
+Result<std::optional<FieldSlab>> SyncCoordinator::feed_verified_slab_frame(
+    const DecodedUdpFrame& frame,
+    UtcMs now_utc_ms) {
+    return reassembly_table_.insert_verified_fragment(frame, now_utc_ms);
+}
+
 Result<std::optional<FieldSlab>> SyncCoordinator::receive_authenticated_slab_datagram(
     std::span<const uint8_t> datagram,
     UtcMs now_utc_ms) {
@@ -1176,7 +1891,7 @@ Result<std::optional<FieldSlab>> SyncCoordinator::receive_authenticated_slab_dat
     if (!decoded.ok()) {
         return {std::nullopt, decoded.status};
     }
-    return reassembly_table_.insert_verified_fragment(decoded.value, now_utc_ms);
+    return feed_verified_slab_frame(decoded.value, now_utc_ms);
 }
 
 bool SyncCoordinator::should_rebalance(std::size_t source_load,
@@ -1193,14 +1908,6 @@ std::vector<OwnershipLeaseRecord> SyncCoordinator::build_fence_handoff(
     if (!is_valid_ballot_node_id(config_.local_node_id) ||
         !is_valid_ballot_node_id(failed_node_id)) {
         return handoffs;
-    }
-
-    std::map<EntityId, SeqNo> base_known;
-    for (const auto& entry : state.known_seq_vector()) {
-        auto [it, inserted] = base_known.emplace(entry.entity_id, entry.known_seq);
-        if (!inserted && entry.known_seq > it->second) {
-            it->second = entry.known_seq;
-        }
     }
 
     const BucketId gc_floor = std::max(confirmed_gc_watermark_, state.confirmed_gc_watermark());
@@ -1231,26 +1938,10 @@ std::vector<OwnershipLeaseRecord> SyncCoordinator::build_fence_handoff(
         if (!can_advance_ballot(base_gen)) {
             continue;
         }
-        const EpochGen new_gen = next_ballot_above(base_gen, config_.local_node_id);
-
-        std::map<EntityId, SeqNo> merged_known = base_known;
-        if (current.has_value()) {
-            for (const auto& entry : current->known_seq_vector) {
-                auto [it, inserted] = merged_known.emplace(entry.entity_id, entry.known_seq);
-                if (!inserted && entry.known_seq > it->second) {
-                    it->second = entry.known_seq;
-                }
-            }
-        }
-
         OwnershipLeaseRecord handoff{};
         handoff.bucket_id = bucket_id;
         handoff.owner_node_id = config_.local_node_id;
-        handoff.epoch_gen = new_gen;
-        handoff.known_seq_vector.reserve(merged_known.size());
-        for (const auto& [entity_id, seq] : merged_known) {
-            handoff.known_seq_vector.push_back(EntityKnownSeq{entity_id, seq});
-        }
+        handoff.epoch_gen = next_ballot_above(base_gen, config_.local_node_id);
         handoffs.push_back(std::move(handoff));
     }
 
@@ -1436,6 +2127,32 @@ std::optional<BucketId> SyncCoordinator::compute_contiguous_gc_watermark(
     return candidate;
 }
 
+BucketId SyncCoordinator::confirmed_gc_watermark() const noexcept {
+    return confirmed_gc_watermark_;
+}
+
+void SyncCoordinator::advance_confirmed_gc_watermark(BucketId new_watermark) noexcept {
+    if (new_watermark <= confirmed_gc_watermark_) {
+        return;
+    }
+    confirmed_gc_watermark_ = new_watermark;
+    for (auto it = bucket_leases_.begin(); it != bucket_leases_.end();) {
+        if (it->first <= confirmed_gc_watermark_) {
+            it = bucket_leases_.erase(it);
+        } else {
+            ++it;
+        }
+    }
+}
+
+uint64_t SyncCoordinator::peer_boot_id(NodeId peer_id) const noexcept {
+    const auto it = peers_.find(peer_id);
+    if (it == peers_.end()) {
+        return 0ULL;
+    }
+    return std::max(it->second.replay_window.peer_boot_id, it->second.bound_boot_id);
+}
+
 PeerHealthState SyncCoordinator::peer_health(NodeId peer_id) const noexcept {
     const auto it = peers_.find(peer_id);
     if (it == peers_.end()) {
@@ -1486,6 +2203,222 @@ void SyncCoordinator::evaluate_peer_timeouts(UtcMs now_utc_ms) {
 
 std::size_t SyncCoordinator::evict_expired_fragments(UtcMs now_utc_ms) noexcept {
     return reassembly_table_.evict_expired(now_utc_ms);
+}
+
+void OriginBootTable::note_wal_slab_present(const FieldSlab& slab) {
+    if (slab.header.origin_node_id == kInvalidNodeId) {
+        return;
+    }
+    if ((slab.header.flags & (kSlabFlagFullStateSnapshot | kSlabFlagRecoveryPrefixChunk)) != 0U) {
+        return;
+    }
+    auto& counts = wal_counts_[slab.header.origin_node_id];
+    if (slab.header.lane_id == static_cast<uint8_t>(HorizonLane::Far)) {
+        ++counts.far_count;
+    } else {
+        ++counts.near_count;
+    }
+}
+
+void OriginBootTable::mark_unverified_disk(NodeId origin_node_id) {
+    if (origin_node_id == kInvalidNodeId) {
+        return;
+    }
+    auto& entry = entries_[origin_node_id];
+    if (entry.source == OriginBootSource::None) {
+        entry.source = OriginBootSource::UnverifiedDisk;
+        entry.boot_id = 0ULL;
+        entry.wal_floor = VerifiedBootWalFloor{};
+    }
+}
+
+void OriginBootTable::reset_boots_preserve_wal_counts() {
+    entries_.clear();
+}
+
+OriginBootObservation OriginBootTable::observe_boot(NodeId origin_node_id,
+                                                    uint64_t boot_id,
+                                                    bool is_direct) {
+    OriginBootObservation obs{};
+    if (origin_node_id == kInvalidNodeId || boot_id == 0ULL) {
+        return obs;
+    }
+    const auto wcit = wal_counts_.find(origin_node_id);
+    const OriginWalCounts counts =
+        (wcit != wal_counts_.end()) ? wcit->second : OriginWalCounts{};
+    auto& entry = entries_[origin_node_id];
+
+    if (is_direct) {
+        if (entry.source == OriginBootSource::None) {
+            entry.source = OriginBootSource::Direct;
+            entry.boot_id = boot_id;
+            entry.wal_floor = VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+            obs.accepted = true;
+            obs.state_reset_required = false;
+        } else if (entry.source == OriginBootSource::UnverifiedDisk) {
+            entry.source = OriginBootSource::Direct;
+            entry.boot_id = boot_id;
+            entry.wal_floor = VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+            obs.accepted = true;
+            obs.state_reset_required = true;
+        } else if (entry.source == OriginBootSource::Relayed) {
+            if (boot_id == entry.boot_id) {
+                entry.source = OriginBootSource::Direct;
+                obs.accepted = true;
+                obs.state_reset_required = false;
+            } else {
+                entry.source = OriginBootSource::Direct;
+                entry.boot_id = boot_id;
+                entry.wal_floor =
+                    VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+                obs.accepted = true;
+                obs.state_reset_required = true;
+            }
+        } else {
+            // entry.source == OriginBootSource::Direct
+            if (boot_id == entry.boot_id) {
+                obs.accepted = true;
+                obs.state_reset_required = false;
+            } else if (boot_id > entry.boot_id) {
+                entry.boot_id = boot_id;
+                entry.wal_floor =
+                    VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+                obs.accepted = true;
+                obs.state_reset_required = true;
+            } else {
+                obs.accepted = false;
+                obs.state_reset_required = false;
+            }
+        }
+    } else {
+        if (entry.source == OriginBootSource::None) {
+            entry.source = OriginBootSource::Relayed;
+            entry.boot_id = boot_id;
+            entry.wal_floor = VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+            obs.accepted = true;
+            obs.state_reset_required = false;
+        } else if (entry.source == OriginBootSource::UnverifiedDisk) {
+            entry.source = OriginBootSource::Relayed;
+            entry.boot_id = boot_id;
+            entry.wal_floor = VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+            obs.accepted = true;
+            obs.state_reset_required = true;
+        } else if (entry.source == OriginBootSource::Relayed) {
+            if (boot_id == entry.boot_id) {
+                obs.accepted = true;
+                obs.state_reset_required = false;
+            } else if (boot_id > entry.boot_id) {
+                entry.boot_id = boot_id;
+                entry.wal_floor =
+                    VerifiedBootWalFloor{boot_id, counts.near_count, counts.far_count};
+                obs.accepted = true;
+                obs.state_reset_required = true;
+            } else {
+                obs.accepted = false;
+                obs.state_reset_required = false;
+            }
+        } else {
+            // entry.source == OriginBootSource::Direct
+            obs.accepted = (boot_id == entry.boot_id);
+            obs.state_reset_required = false;
+        }
+    }
+
+    obs.active_boot_id = entry.boot_id;
+    obs.source = entry.source;
+    return obs;
+}
+
+uint64_t OriginBootTable::verified_boot_for(NodeId origin_node_id) const noexcept {
+    const auto it = entries_.find(origin_node_id);
+    if (it == entries_.end()) {
+        return 0ULL;
+    }
+    if (it->second.source != OriginBootSource::Relayed &&
+        it->second.source != OriginBootSource::Direct) {
+        return 0ULL;
+    }
+    return it->second.boot_id;
+}
+
+bool OriginBootTable::has_verified_boot(NodeId origin_node_id) const noexcept {
+    return verified_boot_for(origin_node_id) != 0ULL;
+}
+
+OriginBootSource OriginBootTable::source_for(NodeId origin_node_id) const noexcept {
+    const auto it = entries_.find(origin_node_id);
+    return (it == entries_.end()) ? OriginBootSource::None : it->second.source;
+}
+
+std::optional<VerifiedBootWalFloor> OriginBootTable::wal_floor_for(
+    NodeId origin_node_id,
+    uint64_t requested_boot_id) const noexcept {
+    const auto it = entries_.find(origin_node_id);
+    if (it == entries_.end()) {
+        return std::nullopt;
+    }
+    const auto& entry = it->second;
+    if (entry.source != OriginBootSource::Relayed && entry.source != OriginBootSource::Direct) {
+        return std::nullopt;
+    }
+    if (entry.boot_id == 0ULL) {
+        return std::nullopt;
+    }
+    if (requested_boot_id != 0ULL && requested_boot_id != entry.boot_id) {
+        return std::nullopt;
+    }
+    return entry.wal_floor;
+}
+
+std::vector<FieldSlab> select_verified_wal_pull_slabs(
+    std::vector<FieldSlab>& scanned_slabs,
+    NodeId origin_node_id,
+    const VerifiedBootWalFloor& wal_floor,
+    SlabSeq from_slab_seq,
+    SlabSeq to_slab_seq,
+    uint32_t max_slabs) {
+    if (origin_node_id == kInvalidNodeId || max_slabs == 0U) {
+        return {};
+    }
+    std::size_t near_seen = 0U;
+    std::size_t far_seen = 0U;
+    std::map<SlabSeq, FieldSlab> disk_hits;
+
+    for (auto& s : scanned_slabs) {
+        if (s.header.origin_node_id != origin_node_id) {
+            continue;
+        }
+        if ((s.header.flags & (kSlabFlagFullStateSnapshot | kSlabFlagRecoveryPrefixChunk)) != 0U) {
+            continue;
+        }
+        const bool is_far = (s.header.lane_id == static_cast<uint8_t>(HorizonLane::Far));
+        const std::size_t lane_idx = is_far ? far_seen++ : near_seen++;
+        const std::size_t lane_floor =
+            is_far ? wal_floor.far_wal_index : wal_floor.near_wal_index;
+        if (lane_idx < lane_floor) {
+            continue;
+        }
+        if (s.header.slab_seq < from_slab_seq ||
+            (to_slab_seq != 0ULL && s.header.slab_seq > to_slab_seq)) {
+            continue;
+        }
+        if (disk_hits.size() < max_slabs) {
+            disk_hits.emplace(s.header.slab_seq, std::move(s));
+        } else if (s.header.slab_seq < disk_hits.rbegin()->first) {
+            disk_hits.erase(std::prev(disk_hits.end()));
+            disk_hits.emplace(s.header.slab_seq, std::move(s));
+        }
+    }
+
+    if (disk_hits.empty() || disk_hits.begin()->first != from_slab_seq) {
+        return {};
+    }
+    std::vector<FieldSlab> out;
+    out.reserve(disk_hits.size());
+    for (auto& [_, ds] : disk_hits) {
+        out.push_back(std::move(ds));
+    }
+    return out;
 }
 
 }  // namespace field_engine

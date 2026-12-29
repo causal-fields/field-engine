@@ -471,6 +471,22 @@ Result<std::vector<FieldSlab>> InMemoryBackend::scan_segment(SegmentId segment_i
     return {it->second.slabs, Status::Ok()};
 }
 
+Result<std::vector<FieldSlab>> InMemoryBackend::scan_slabs_readonly() const {
+    std::vector<SegmentId> ids;
+    ids.reserve(segments_.size());
+    for (const auto& [seg_id, _] : segments_) {
+        ids.push_back(seg_id);
+    }
+    std::sort(ids.begin(), ids.end());
+
+    std::vector<FieldSlab> out;
+    for (SegmentId seg_id : ids) {
+        const auto& slabs = segments_.at(seg_id).slabs;
+        out.insert(out.end(), slabs.begin(), slabs.end());
+    }
+    return {std::move(out), Status::Ok()};
+}
+
 Result<StorageRecoveryReport> InMemoryBackend::recover(
     const std::function<Status(const FieldSlab&)>& on_slab) {
     StorageRecoveryReport report{};
@@ -825,6 +841,86 @@ Result<std::vector<FieldSlab>> SlabFileBackend::scan_segment(SegmentId segment_i
         return {{}, scan_res.status};
     }
     return {std::move(scan_res.value.slabs), Status::Ok()};
+}
+
+Result<std::vector<FieldSlab>> SlabFileBackend::scan_slabs_readonly() const {
+    DIR* dir = ::opendir(config_.data_dir.c_str());
+    if (dir == nullptr) {
+        return {{}, Status::Error(StatusCode::IoError)};
+    }
+
+    struct DiscoveredFile {
+        SegmentId id{0U};
+        HorizonLane lane{HorizonLane::Near};
+        bool is_sealed{false};
+        std::string path{};
+    };
+    std::vector<DiscoveredFile> near_files;
+    std::vector<DiscoveredFile> far_files;
+
+    for (;;) {
+        errno = 0;
+        const struct dirent* ent = ::readdir(dir);
+        if (ent == nullptr) {
+            if (errno != 0) {
+                ::closedir(dir);
+                return {{}, Status::Error(StatusCode::IoError)};
+            }
+            break;
+        }
+        const std::string name(ent->d_name);
+        HorizonLane lane = HorizonLane::Near;
+        SegmentId seg_id = 0U;
+        bool is_sealed = false;
+        if (!parse_segment_filename(name, lane, seg_id, is_sealed)) {
+            continue;
+        }
+        DiscoveredFile item{seg_id, lane, is_sealed, join_path(config_.data_dir, name)};
+        if (lane == HorizonLane::Far) {
+            far_files.push_back(std::move(item));
+        } else {
+            near_files.push_back(std::move(item));
+        }
+    }
+    ::closedir(dir);
+
+    auto by_id = [](const DiscoveredFile& lhs, const DiscoveredFile& rhs) {
+        if (lhs.id != rhs.id) {
+            return lhs.id < rhs.id;
+        }
+        return lhs.is_sealed && !rhs.is_sealed;
+    };
+    std::sort(near_files.begin(), near_files.end(), by_id);
+    std::sort(far_files.begin(), far_files.end(), by_id);
+
+    std::vector<FieldSlab> all_slabs;
+    auto scan_lane = [&](const std::vector<DiscoveredFile>& files) -> Status {
+        for (const auto& file : files) {
+            auto raw_res = read_entire_file(file.path);
+            if (!raw_res.ok()) {
+                return raw_res.status;
+            }
+            // Strictly read-only: sealed segments verify FSEL footer; active segments reject
+            // torn/corrupted bytes without truncating or mutating any file or backend state.
+            auto scan_res = file.is_sealed ? scan_sealed_segment_bytes(raw_res.value)
+                                           : scan_segment_bytes(raw_res.value, false);
+            if (!scan_res.ok()) {
+                return scan_res.status;
+            }
+            for (auto& slab : scan_res.value.slabs) {
+                all_slabs.push_back(std::move(slab));
+            }
+        }
+        return Status::Ok();
+    };
+
+    if (const Status st = scan_lane(near_files); !st.ok()) {
+        return {{}, st};
+    }
+    if (const Status st = scan_lane(far_files); !st.ok()) {
+        return {{}, st};
+    }
+    return {std::move(all_slabs), Status::Ok()};
 }
 
 Result<StorageRecoveryReport> SlabFileBackend::recover(

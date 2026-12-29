@@ -1,188 +1,184 @@
 **English** | [简体中文](../docs/zh-CN/results/benchmarks.md)
 
-# field-engine Benchmark & Multi-Host Cross-Architecture Verification Report
+# field-engine Runtime Benchmark & Verification Report (Sealed Stage 2.4)
 
 > **Evidence Tier Declaration (per [AGENTS.md](../AGENTS.md) Section 3)**
 >
-> - **Evidence Tier 3 (Unit Tests & Sanitizer Verification)**: All 12 unit, join-semilattice property, concurrency race, and regression test suites (`field_engine_tests`) pass in both `Release` (`-O2 -Werror`) and `ASan+UBSan` (`-O1 -g -fsanitize=address,undefined`) builds.
-> - **Evidence Tier 4 (Prototype Single-Host Multi-Process & 3-Host Heterogeneous Cluster Measurements)**: All throughput, latency percentile, disk persistence, and real `SIGKILL` crash-recovery figures in this report come from real executable runs on target hardware. They reflect prototype behavior at controlled workload scales only, **must not be extrapolated into geo-distributed production SLAs, and constitute no replacement claim for any commercial or open-source middleware**.
+> - **Tiers 1–3 (math derivation; bounded `TLC2` verification; `TLC2 -simulate` sampling)**: belong to the companion formal-specification repository `causal-queue-field`. No machine-checked refinement proof links those TLA+ models to this C++20 prototype; where bounded statistics are compared, agreement is statistics parity only, not state-graph isomorphism or edge-by-edge equivalence.
+> - **Tier 4 (Prototype runtime measurement)**: every test count, exit code, benchmark metric, latency percentile, and failover result in this report was transcribed from recorded runs of the sealed Stage 2.4 tree. No value is pre-filled or estimated. Results reflect single-host loopback prototype behavior at controlled workload scales only; they **must not be extrapolated into geo-distributed production SLAs and constitute no replacement claim for any commercial or open-source middleware**.
 
 ---
 
-## 1. Test Environment & Build Configuration
+## 1. Test Environments & Build Configuration
 
-All binaries depend solely on the C++20 standard library and standard POSIX APIs, compiled uniformly with `-std=c++20 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread` (zero warnings).
+All binaries depend only on the C++20 standard library and standard POSIX APIs. Release builds use `-std=c++20 -O2 -Wall -Wextra -Wpedantic -Wconversion -Wshadow -Werror -pthread`; sanitizer builds use `-O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer` with the same warning flags.
 
-| Host Label | OS & Architecture | Compiler & Version | CPU Cores | Durability Sync Primitive | Network Topology & Measured RTT Baseline |
-| --- | --- | --- | --- | --- | --- |
-| `Host-1` | macOS `arm64` | Apple Clang 21.0.0 | 10-core | `F_FULLFSYNC` | Same LAN to `Host-2`: avg 5.36 ms (4.53–6.07 ms) |
-| `Host-2` | Linux `x86_64` | G++ 11.4.0 | 6-core | `fdatasync` | Same LAN to `Host-1`: avg 5.36 ms (4.53–6.07 ms) |
-| `Host-3` | macOS `arm64` | Reused `Host-1` binary | — | `F_FULLFSYNC` | Cross-WAN overlay network (1280 B interface MTU); to `Host-1` avg 29.55 ms (23.02–39.01 ms), to `Host-2` avg 16.79 ms (15.05–18.75 ms) |
-
-### Evidence Tier 3: Unit Test & Sanitizer Summary
-
-| Target Host | Build System & Mode | Test Result |
+| Environment | Compiler / Durability Primitive | Role in This Report |
 | --- | --- | --- |
-| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make Release (`-O2`/`-O3 -Werror`) | **12 / 12 PASS** (0 warnings) |
-| `Host-1` (`macOS arm64`, Apple Clang 21.0.0) | CMake + Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS** (0 warnings / 0 OOB / 0 UB; Bench 1–4 `--scale small` all pass) |
-| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make Release (`-O2 -Werror`) | **12 / 12 PASS** (0 warnings) |
-| `Host-2` (`Linux x86_64`, G++ 11.4.0) | Make `ASan + UBSan` (`-O1 -g`) | **12 / 12 PASS** (0 warnings / 0 OOB / 0 UB; Bench 1–4 `--scale small` all pass) |
+| `macOS ARM64 (Apple Clang)` | Apple Clang / `F_FULLFSYNC` | Primary runtime platform: header check, Release tests, `ASan`/`UBSan` tests, Bench 1–4, terminal-outcome audit control, live 2-process UDP/TCP failover |
+| `Linux x86_64 (GCC 11.4)` | GCC 11.4 / `fdatasync` | Cross-platform check: header syntax check, strict compilation of all 9 modified sources plus tests/node/benchmark, full test suite, CLI validation |
+
+### 1.1 Build & Test Checks (Tier 4)
+
+| Check | Environment | Result |
+| --- | --- | --- |
+| Header syntax check (all 9 headers) | `macOS ARM64 (Apple Clang)` | **PASS** (exit 0) |
+| Release unit/regression suite (`make test`) | `macOS ARM64 (Apple Clang)` | **PASS** — 20 passed, 0 failed (exit 0) |
+| `ASan`/`UBSan` unit/regression suite (`make asan-test`) | `macOS ARM64 (Apple Clang)` | **PASS** — 20 passed, 0 failed (exit 0) |
+| `ASan`/`UBSan` node & benchmark build | `macOS ARM64 (Apple Clang)` | **PASS** (exit 0) |
+| Header syntax check (all 9 headers) | `Linux x86_64 (GCC 11.4)` | **PASS** (exit 0) |
+| Strict compilation of full library sources (including all 9 modified files) + tests/node/benchmark (full `-Werror`) | `Linux x86_64 (GCC 11.4)` | **PASS** (exit 0; one pre-existing untouched-file warning disclosed in Section 4.3) |
+| Full test suite | `Linux x86_64 (GCC 11.4)` | **PASS** — 20 passed, 0 failed (exit 0) |
+| Built node CLI validation | `Linux x86_64 (GCC 11.4)` | **PASS** — invalid `--mtu 70000` exit 2; invalid `--transport` exit 2 |
+| Unmodified `make CXX=g++ test` / benchmark build | `Linux x86_64 (GCC 11.4)` | **FAIL (exit 2)** on pre-existing untouched `src/state_field.cpp:433` `-Wmaybe-uninitialized`; disclosed in Section 4.3 |
 
 ---
 
-## 2. Single-Host Benchmarks (Bench 1–4, Evidence Tier 4)
+## 2. Single-Host Benchmarks (Bench 1–4, Tier 4)
 
-Execution commands:
-
-```bash
-# Host-1 (macOS arm64)
-cmake -S . -B build/cmake-release -DCMAKE_BUILD_TYPE=Release && cmake --build build/cmake-release -j
-ctest --test-dir build/cmake-release --output-on-failure
-./build/cmake-release/benchmarks/field_engine_bench --bench all
-make all && make test && make asan-test
-
-# Host-2 (Linux x86_64)
-make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test
-./build/make-gpp-release/field_engine_bench --bench all
-```
+Bench 1–4 ran on `macOS ARM64 (Apple Clang)` via `make bench` (`build/make-cpp-release/field_engine_bench --bench all`).
 
 ### 2.1 Bench 1: Unified `FieldSlab` Codec, State Join, Dual Backends & Hot-Key Coalescing Throughput
 
-| Metric | `Host-1` (`macOS arm64`, Apple Clang) | `Host-2` (`Linux x86_64`, G++ 11.4) |
-| --- | --- | --- |
-| `encode_crc32c` throughput (rec/s) | 1,778,891.3 | 1,952,818.8 |
-| `decode_crc32c` throughput (rec/s) | 2,410,691.4 | 2,806,611.3 |
-| Average encoded size per record (bytes/rec) | 122.6 | 122.6 |
-| `StateField::join_slab` throughput (rec/s) | 1,035,406.6 | 504,747.2 |
-| `InMemoryBackend` write throughput (rec/s) | 2,961,335.8 | 1,995,677.3 |
-| `InMemoryBackend` per-slab latency `p50` / `p99` (us) | 34.1 / 38.8 | 51.8 / 55.8 |
-| `SlabFileBackend` durable throughput (rec/s, full flush) | 25,488.1 | 32,905.6 |
-| `SlabFileBackend` `append` latency `p50` / `p99` (us) | 82.1 / 215.0 | 59.6 / 92.2 |
-| `SlabFileBackend` sync flush latency `p50` / `p99` (us) | 3,864.1 / 5,737.4 (`F_FULLFSYNC`) | 2,613.4 / 3,356.1 (`fdatasync`) |
-| Active-window hot-key coalescing submitted / superseded-revoked / winning executed | 5,000 / 4,950 / 50 | 5,000 / 4,950 / 50 |
-| Hot-key coalescing submit throughput (rec/s) | 56,929.4 | 45,064.6 |
-| Status | **PASS** | **PASS** |
+| Metric | Measured Value |
+| --- | --- |
+| `encode_crc32c` throughput (rec/s) | 1,065,371.7 |
+| `decode_crc32c` throughput (rec/s) | 2,148,477.6 |
+| Average encoded size per record (bytes/rec) | 122.6 |
+| `StateField::join_slab` throughput (rec/s) | 2,199,816.6 |
+| `InMemoryBackend` write throughput (rec/s) | 1,866,208.4 |
+| `InMemoryBackend` per-slab latency `p50` / `p99` (us) | 53.2 / 62.1 |
+| `SlabFileBackend` durable throughput (rec/s, full flush) | 25,616.3 |
+| `SlabFileBackend` `append` latency `p50` / `p99` (us) | 165.9 / 199.8 |
+| `SlabFileBackend` sync-flush latency `p50` / `p99` (us) | 3,821.6 / 5,030.5 |
+| Active-window hot-key coalescing submitted / superseded-settled / winning executed | 5,000 / 4,950 / 50 |
+| Hot-key coalescing submit throughput (rec/s) | 621,008.7 |
+| Status | **PASS** |
 
-### 2.2 Bench 2: Near / Far Horizon Isolation, Residual Reabsorption & Contiguous GC Gate
+### 2.2 Bench 2: Near / Far Horizon Isolation, Residual Reabsorption & GC Gate
 
-| Metric | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
-| --- | --- | --- |
-| Reclaimed & `unlink`ed Near segments | 11 | 11 |
-| Unaffected Far segments | 1 | 1 |
-| Disk usage before / after reclamation (bytes) | 119,440 / 23,704 | 119,440 / 23,704 |
-| Actual space reclaimed (bytes) | 95,736 (80.2%) | 95,736 (80.2%) |
-| Live tasks recovered after restart | 40 | 40 |
-| Resurrected pruned buckets (`resurrected_pruned`) | 0 | 0 |
-| Status | **PASS** | **PASS** |
+| Metric | Measured Value |
+| --- | --- |
+| Reclaimed & `unlink`ed Near segments | 11 |
+| Unaffected Far segments | 1 |
+| Disk usage before / after reclamation (bytes) | 119,440 / 23,704 |
+| Reclaimed bytes | 95,736 |
+| Live tasks recovered after restart | 40 |
+| Resurrected pruned buckets (`resurrected_pruned`) | 0 |
+| Status | **PASS** |
 
-### 2.3 Bench 3: Multi-Threaded Concurrent Execution vs. Revocation Race, Per-Bucket Fencing & Conserved Permits
+### 2.3 Bench 3: Concurrent Execute-vs-Revoke Race, Fencing & Permit Conservation
 
-| Metric | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
-| --- | --- | --- |
-| Total tasks / verified entities | 2,000 / 100 | 2,000 / 100 |
-| Terminal distribution (`executed` / `revoked`) | 1,833 / 167 | 1,485 / 515 |
-| Concurrent arbitration throughput (ops/s) | 676,971.8 | 516,497.4 |
-| Dual-outcome violations (`dual_outcome_violations`) | 0 | 0 |
-| Duplicate executions (`duplicate_executions`) | 0 | 0 |
-| Stale generation attempts / accepted (`stale_gen`) | 200 / 0 | 200 / 0 |
-| Causal order violations (`causal_order_violations`) | 0 | 0 |
-| Concurrency permits conserved (`permits_conserved`) | 16 / 16 | 16 / 16 |
-| Status | **PASS** | **PASS** |
+| Metric | Measured Value |
+| --- | --- |
+| Total tasks / verified entities | 2,000 / 100 |
+| Terminal distribution (`executed` / `revoked`) | 1,777 / 223 |
+| Concurrent arbitration throughput (ops/s) | 174,111.8 |
+| Dual-outcome violations (`dual_outcome_violations`) | 0 |
+| Duplicate executions (`duplicate_executions`) | 0 |
+| Stale generation attempts / accepted | 200 / 0 |
+| Causal order violations (`causal_order_violations`) | 0 |
+| Concurrency permits conserved (`permits_conserved`) | 16 / 16 |
+| Status | **PASS** |
 
-### 2.4 Bench 4: Single-Host Multi-Process Real POSIX UDP 3-Node Fault Cluster (`127.0.0.1`, `--mtu 1200`)
+### 2.4 Bench 4: Local Multi-Process Real POSIX UDP 3-Node Fault Cluster
 
-All sub-scenarios enforce post-graceful-shutdown terminal `STATS` and `SETTLED_KEYS` queries against the standalone sink (rejecting fallback to pre-shutdown statistics), verify `unique_settled`, `duplicate_execution_successes == 0`, `duplicate_revoke_successes == 0`, and `dual_outcome_violations == 0` over the `(EntityId, SeqNo)` audit table, and confirm exact set equality between settled keys and expected workload keys (`keys_exact=1`).
+All sub-scenarios enforce post-shutdown sink audit queries (`STATS`, `SETTLED_KEYS`, `SETTLED_OUTCOMES`, `SINK_ACTIVITY`) and independent per-key expected-outcome verification (`outcome_verifier.hpp`). Every sub-scenario reports `BENCH_4_RESULT=PASS` and `OVERALL_BENCH_STATUS=PASS` (`CHECK4_EXIT=0`).
 
-| Sub-Scenario | `Host-1` (`macOS arm64`) | `Host-2` (`Linux x86_64`) |
-| --- | --- | --- |
-| **4a Steady-state convergence & fragment reassembly** | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1612`, `frag_tx_slabs=26`, `frag_rx_frames=552`, `dual_violations=0`, `auth_fail=0` (**PASS**) | `unique_settled=180/180` (`142 exec / 38 rev`), `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1410`, `frag_tx_slabs=24`, `frag_rx_frames=564`, `dual_violations=0`, `auth_fail=0` (**PASS**) |
-| **4b `SIGKILL` crash & disk recovery** | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=4`, `recovery_converge_ms=1969`, `dual_violations=0` (**PASS**) | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=3`, `recovery_converge_ms=1912`, `dual_violations=0` (**PASS**) |
-| **4c In-memory node `SIGKILL` + cold-start observer + 15% packet loss** | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=7`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=6`, `observer_bootstrap_ms=639`, `udp_dropped_sim=68`, `converge_ms=2269`, `dual_violations=0` (**PASS**) | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=5`, `unguarded_writes=0`, `full_snap_verified=1`, `partial_skipped=0`, `observer_bootstrap_ms=340`, `udp_dropped_sim=78`, `converge_ms=3169`, `dual_violations=0` (**PASS**) |
-
----
-
-## 3. Real 3-Host Cross-Architecture / Cross-WAN Heterogeneous Cluster Verification (Evidence Tier 4)
-
-Three separate physical hosts communicate over real UDP (`--mtu 1200`, actively triggering multi-fragment `FieldSlab` fragmentation and reassembly inside the 1280 B overlay network MTU) and share a single-process TCP `LinearizableSink` arbitration service hosted on `Host-1`, forming a 3-node cross-architecture heterogeneous cluster (macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`). Every scenario enforces post-shutdown terminal `STATS` + `SETTLED_KEYS` independent audit queries verifying zero duplicate executions/revocations and exact full-key matching on `(EntityId, SeqNo)`. A cold-start observer exits observer mode only after receiving a complete 7-component snapshot marked as a full state snapshot and cross-verifying the sink GC watermark. Fence takeover strictly executes the 5-step sequence ("build handoff -> sink per-bucket fence -> sink per-slot claim -> `FenceNotice` persist & flush -> local absorb/confirm & broadcast"), with incomplete takeovers persisted in `pending_fence_takeovers_` until all five steps converge.
-
-### 3.1 Summary Results
-
-| Scenario | Fault & Network Conditions | Independent Unique Settled (Exec / Revoke / Exact Key Match) | Convergence / Recovery Time | Fragmented Slabs / Reassembled Frames | Crash-Recovery / Observer-Guard Observations | Safety Invariants (Dual / Dup Exec / Dup Rev / HMAC Fail / Permits) | Verdict |
-| --- | --- | --- | --- | --- | --- | --- | --- |
-| **3H-A Cross-arch WAN steady-state convergence** | All nodes `SlabFileBackend`, `--mtu 1200`, 60 tasks/node (20% revoke) | **180 / 180** (`142` / `38` / `keys_exact=1`) | 4,729 ms | 46 slabs / 564 frames (166 reassemblies) | All 3 nodes converged to `unsettled=0`, `active_cursors=18`; `fence_takeover_retries=0` | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
-| **3H-B Cross-arch `SIGKILL` crash & disk recovery** | In-flight real `SIGKILL` to `Host-2` (Linux `x86_64`), restarted 1.0 s later against original disk directory (without `--bootstrap-initial`) | **144 / 144** (`120` / `24` / `keys_exact=1`) | 3,071 ms (restart to full convergence) | 46 slabs / 540 frames (125 reassemblies) | `Host-2`: `recovered_from_disk=1`, `recovered_slabs=10`; completed 42 executions & 7 revocations post-restart; 5 crash-replay duplicates idempotently rejected (`dup_rejected=5`) | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
-| **3H-C Cross-WAN `InMemoryBackend` `SIGKILL` + cold-start observer + 10% simulated loss** | `Host-1`/`Host-2` persistent, `Host-3` in-memory; in-flight `SIGKILL` to `Host-3`, restarted without `--bootstrap-initial` under cluster-wide 10% simulated UDP packet loss | **120 / 120** (`100` / `20` / `keys_exact=1`) | 3,720 ms (restart to full convergence) | 52 slabs / 391 frames (118 reassemblies) | `Host-3`: `started_as_cold_observer=1`, `observer_writes_blocked=2` (real `ObserverColdStart` rejections), `observer_unguarded_writes=0`, `observer_full_snapshot_verified=1`, `observer_bootstrap_ms=27`; cluster-wide simulated drops `udp_dropped_sim=54` frames | `0` / `0` / `0` / `0` / `16/16` | **PASS** |
-
-### 3.2 Per-Node Breakdown
-
-#### Scenario 3H-A (`sink`: `unique_settled=180`, `unique_executed=142`, `unique_revoked=38`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=540`)
-
-| Node | Injected Tasks / Revokes | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | `peers_fenced` / Retries | Permits Conserved |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Node 1 (`Host-1`) | 60 / 13 | 55 / 15 | 0 / 0 | 18 | 362 / 19 | 171 / 151 / 40 | 1 / 0 | 16 / 16 |
-| Node 2 (`Host-2`) | 60 / 13 | 87 / 23 | 0 / 0 | 18 | 330 / 19 | 167 / 139 / 45 | 1 / 0 | 16 / 16 |
-| Node 3 (`Host-3`) | 60 / 12 | 0 / 0 | 0 / 0 | 18 | 48 / 8 | 322 / 274 / 81 | 0 / 0 | 16 / 16 |
-
-> **Disclosure on cross-WAN latency and fencing behavior**: In 3H-A, `Host-3` experienced both `F_FULLFSYNC` persistence barriers and cross-WAN RTT to the Sink for synchronous RPC round-trips, causing `Host-1` and `Host-2` under the default `fence_timeout_ms=3000` threshold to trigger one deterministic 5-step atomic per-bucket/per-slot fence handoff (`peers_fenced=1`, `fence_takeover_retries=0` each). All 180 tasks were seamlessly settled by the takeover nodes (`55+87+0=142` executions, `15+23+0=38` revocations), with exact `SETTLED_KEYS` 180/180 match, zero lost tasks, zero duplicate executions, and zero dual-outcome violations.
-
-#### Scenario 3H-B (`sink`: `unique_settled=144`, `unique_executed=120`, `unique_revoked=24`, `dup_rejected=5`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=590`)
-
-| Node | Disk Recovery State | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | `peers_fenced` / Retries | Permits Conserved |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Node 1 (`Host-1`) | Continuously online | 40 / 8 | 0 / 0 | 18 | 432 / 24 | 157 / 146 / 31 | 1 / 0 | 16 / 16 |
-| Node 2 (`Host-2`, restarted instance) | `recovered_from_disk=1`, `recovered_slabs=10` | 42 / 7 | 0 / 0 | 18 | 124 / 12 | 82 / 73 / 27 | 0 / 0 | 16 / 16 |
-| Node 3 (`Host-3`) | Continuously online | 33 / 7 | 0 / 0 | 18 | 82 / 10 | 348 / 321 / 67 | 0 / 0 | 16 / 16 |
-
-> Note: Prior to crashing, Node 2 had completed 5 executions and 2 revocations at the sink; combined with post-restart local totals across the 3 nodes (executions `40+42+33=115`, revocations `8+7+7=22`), the sums match the sink's deduplicated totals (`120` executions / `24` revocations) exactly. Five duplicate submissions from crash-recovery replay were safely rejected by the sink (`dup_rejected=5`), and independent audit confirmed `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, and exact `SETTLED_KEYS` 144/144 equality.
-
-#### Scenario 3H-C (`sink`: `unique_settled=120`, `unique_executed=100`, `unique_revoked=20`, `dup_rejected=0`, `stale_gen_rejected=0`, `duplicate_execution_successes=0`, `duplicate_revoke_successes=0`, `dual_outcome_violations=0`, `keys_exact=1`, `rpc_total=467`)
-
-| Node | Observer Guard State | Simulated Dropped Frames | Local Exec / Revoke | Unsettled Tasks / Revokes | Active Cursors | UDP TX Frames / Frag Slabs | UDP RX Frames / Frag Frames / Reassembled Slabs | Permits Conserved |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Node 1 (`Host-1`) | Continuously online | 16 | 34 / 6 | 0 / 0 | 16 | 264 / 20 | 148 / 127 / 41 | 16 / 16 |
-| Node 2 (`Host-2`) | Continuously online | 21 | 34 / 6 | 0 / 0 | 16 | 218 / 21 | 153 / 131 / 38 | 16 / 16 |
-| Node 3 (`Host-3`, observer restart instance) | `started_as_cold_observer=1`, `writes_blocked=2`, `unguarded=0`, `partial_skipped=0`, `full_snap_verified=1`, `bootstrap_ms=27` | 17 | 32 / 7 | 0 / 0 | 16 | 100 / 11 | 154 / 133 / 39 | 16 / 16 |
-
-> Note: Prior to crashing, Node 3 had completed 1 revocation at the sink; combined with post-restart local totals (`6+6+7=19`), the sum equals the sink's `20` total revocations, and executions (`34+34+32=100`) match strictly. Under cluster-wide 10% simulated packet loss (54 frames dropped total) over the cross-WAN link, the cold-start observer guard strictly intercepted 2 premature write attempts via the real `prepare_durable_outbound` interface (`observer_unguarded_writes=0`), exiting observer mode only after receiving the complete 7-component full state snapshot and verifying the sink GC watermark in 27 ms, then safely injecting and settling 24 additional tasks (`SETTLED_KEYS` 120/120 exact match).
+| Sub-Scenario | Measured Fields |
+| --- | --- |
+| **4a Steady-state convergence & fragmentation** | `unique_settled=180/180`, `unique_executed=142`, `unique_revoked=38`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `converge_ms=1597`, `frag_tx_slabs=9`, `frag_rx_frames=60`, `dual_violations=0`, `auth_fail=0`, `a1_keys=180/180`, `outcome_mismatches=0`, `max_concurrent_active=1` (**PASS**) |
+| **4b `SIGKILL` crash & disk recovery** | `unique_settled=144/144`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `recovered_slabs=5`, `recovery_converge_ms=1926`, `dual_violations=0`, `a1_keys=144/144`, `outcome_mismatches=0`, `max_concurrent_active=1` (**PASS**) |
+| **4c In-memory node `SIGKILL` + cold-start observer + 15% simulated packet loss** | `unique_settled=120/120`, `dup_exec=0`, `dup_rev=0`, `keys_exact=1`, `observer_writes_blocked=5`, `full_snap_verified=1`, `rec_req=3`, `rec_snap=1`, `observer_bootstrap_ms=347`, `udp_dropped_sim=57`, `converge_ms=2073`, `dual_violations=0`, `a1_keys=120/120`, `outcome_mismatches=0`, `max_concurrent_active=1` (**PASS**) |
+| **4d Permit hysteresis + compact sync (`c1`)** | `unique_settled=108/108`, `local_exec=[33,27,30]`, `hb_tx=44`, `flux_tx=7`, `pull_tx=29`, `pull_resp=58`, `gc_wm=7194151098`, `gc_adv=9`, `max_active=1/1`, `converge_ms=1888` (**PASS**) |
+| **4d Permit hysteresis + compact sync (`c2`)** | `unique_settled=108/108`, `local_exec=[35,30,25]`, `hb_tx=42`, `flux_tx=9`, `pull_tx=27`, `pull_resp=93`, `gc_wm=7194151109`, `gc_adv=10`, `max_active=1/2`, `converge_ms=1662` (**PASS**) |
 
 ---
 
-## 4. Reproducible Generic Command Examples
+## 3. Terminal-Outcome Contract Control (`python3 audit/field-theory/run.py --terminal`, Tier 4)
 
-The following examples use RFC 5737 documentation IP addresses (`198.51.100.11` / `198.51.100.12` / `198.51.100.13`) to illustrate 3-host startup; for single-host local reproduction, substitute `127.0.0.1` or run `field_engine_bench --bench 4`.
+The terminal control verifies that the independent per-key outcome audit accepts correct outcomes and rejects swapped outcomes. The wrapper script exits 0 when the experiment completes; `judge_exit` is the acceptance signal.
+
+| Run | `judge_exit` | 4a Events / Keys / Executed / Revoked | `outcome_mismatches` | Notes |
+| --- | --- | --- | --- | --- |
+| Baseline (unmodified outcomes) | **0** | 180 / 180 / 142 / 38 | **0** | `OVERALL_BENCH_STATUS=PASS` (`CHECK5_EXIT=0`) |
+| Negative swap control | **1** | 180 / 180 / 142 / 38 | **2** | Detected `(1000001,1)` expected `R` actual `E` and `(1000001,2)` expected `E` actual `R`; `OVERALL_BENCH_STATUS=FAIL`; both mismatches reported as expected (`CHECK5_EXIT=0`) |
+
+---
+
+## 4. Live Failover & Cross-Platform Checks (Tier 4)
+
+### 4.1 Live 2-Process UDP `SIGKILL` Failover (`macOS ARM64 (Apple Clang)`)
+
+- Node 2 `SIGKILL` injected: `CHECK6_N2_SIGKILLED=True`.
+- Sink audit: `unique_settled=56/56`, `exact_match=True`, `dup=0`, `dual=0`, `executed=43`, `revoked=13`.
+- Exit codes: surviving node `0`, sink `0`; `CHECK6_EXIT=0`.
+
+### 4.2 Live 2-Process TCP `SIGKILL` Failover + Restart/Reconnect under `ASan`/`UBSan` (`macOS ARM64 (Apple Clang)`)
+
+- CLI validation: `--mtu 70000` exits `2` with `Invalid --mtu value (must be in [216, 65536]): 70000` on both TCP and UDP; `--transport bogus` exits `2` with `Invalid --transport value (expected 'udp' or 'tcp'): bogus`.
+- Node 2 `SIGKILL` injected: `CHECK7_N2_SIGKILLED=True`.
+- Phase 1 failover: `unique_settled=56/56`, `exact_match=True`, `dup=0`, `dual=0`.
+- Phase 2 restart/reconnect: `unique_settled=68/68`, `exact_match=True`, `dup=0`, `dual=0`, `executed=52`, `revoked=16`.
+- Surviving node stats (emitted field names retain `udp_*`): `peers_fenced=1`, `udp_tx_frames=24`, `udp_rx_frames=24`, `udp_tx_fragmented_slabs=2`.
+- Restarted cold-observer stats: `started_as_cold_observer=1`, `observer_bootstrap_completed=1`, `observer_full_snapshot_verified=1`, `observer_unguarded_writes=0`, `recovery_sync_snap_rx=1`, `observer_bootstrap_ms=116`.
+- Exit codes: `n1_rc=0`, `n2b_rc=0`, `sink_rc=0`; `ASAN_UBSAN_ERRORS=0`; `CHECK7_EXIT=0`.
+
+### 4.3 Linux `x86_64` (`GCC 11.4`) Cross-Platform Check
+
+- Header syntax check: exit `0` (9/9 headers).
+- Strict compilation of full library sources (including all 9 modified files) with full warning flags, plus tests, node, and benchmark compile+link: exit `0` (`CHECK8_STRICT_9FILES_EXIT=0`).
+- Full test suite: 20 passed, 0 failed (exit `0`).
+- Built node CLI checks: `--mtu 70000` exit `2`; invalid `--transport` exit `2`.
+- **Pre-existing untouched-file warning disclosure**: an unmodified `make CXX=g++ test` and benchmark build fail (exit `2`) because untouched `src/state_field.cpp:433` in `StateField::submit_revoke` triggers GCC 11.4 `-Wmaybe-uninitialized` on `std::optional<long int>` handling, treated as an error by `-Werror`. The same warning is emitted as a warning during strict compilation of that untouched file while all 9 modified sources compile cleanly and the strict build exits `0`. This pre-existing warning was not modified in Stage 2.4.
+
+---
+
+## 5. Reproducible Commands
+
+Run from the repository root. All generated files stay under local build/run directories.
 
 ```bash
-# 1. Start the shared LinearizableSink TCP arbitration service on Host-1
-./field_engine_node --mode sink --bind 198.51.100.11:19840 \
-  --control-file /tmp/fe-run/sink.ready --stats-out /tmp/fe-run/sink.stats --duration-sec 45
+make clean && make header-check
+make test
+make asan-test
+make bench
+python3 audit/field-theory/run.py --terminal
 
-# 2. Start Node 1 on Host-1
-./field_engine_node --mode node --node-id 1 --bind 198.51.100.11:19841 \
-  --peer 2:198.51.100.12:19842 --peer 3:198.51.100.13:19843 \
-  --sink 198.51.100.11:19840 --storage /tmp/fe-run/n1 --mtu 1200 \
-  --tasks 60 --entities 6 --revoke-pct 20 --duration-sec 35 \
-  --bootstrap-initial --stats-out /tmp/fe-run/n1.stats
+# Cross-platform checks on Linux x86_64 (GCC 11.4)
+make CXX=g++ clean && make CXX=g++ header-check
+make CXX=g++ test
+```
 
-# 3. Start Node 2 on Host-2
-./field_engine_node --mode node --node-id 2 --bind 198.51.100.12:19842 \
-  --peer 1:198.51.100.11:19841 --peer 3:198.51.100.13:19843 \
-  --sink 198.51.100.11:19840 --storage /tmp/fe-run/n2 --mtu 1200 \
-  --tasks 60 --entities 6 --revoke-pct 20 --duration-sec 35 \
-  --bootstrap-initial --stats-out /tmp/fe-run/n2.stats
+Example 2-process loopback failover setup (use a local scratch directory such as `run/`; omit `--bootstrap-initial` when restarting a cold observer):
 
-# 4. Start Node 3 on Host-3 (for cold-start observer restart, switch to --in-memory and omit --bootstrap-initial)
-./field_engine_node --mode node --node-id 3 --bind 198.51.100.13:19843 \
-  --peer 1:198.51.100.11:19841 --peer 2:198.51.100.12:19842 \
-  --sink 198.51.100.11:19840 --storage /tmp/fe-run/n3 --mtu 1200 \
-  --tasks 60 --entities 6 --revoke-pct 20 --duration-sec 35 \
-  --bootstrap-initial --stats-out /tmp/fe-run/n3.stats
+```bash
+# Sink service
+./build/make-cpp-release/field_engine_node --mode sink --bind 127.0.0.1:19840 \
+  --control-file run/sink.ready --stats-out run/sink.stats --duration-sec 30
+
+# Node 1 (UDP default; add --transport tcp to exercise TCP framing)
+./build/make-cpp-release/field_engine_node --mode node --node-id 1 \
+  --bind 127.0.0.1:19841 --peer 2:127.0.0.1:19842 \
+  --sink 127.0.0.1:19840 --storage run/n1 \
+  --tasks 30 --entities 6 --revoke-pct 20 --duration-sec 20 \
+  --bootstrap-initial --stats-out run/n1.stats
+
+# Node 2
+./build/make-cpp-release/field_engine_node --mode node --node-id 2 \
+  --bind 127.0.0.1:19842 --peer 1:127.0.0.1:19841 \
+  --sink 127.0.0.1:19840 --storage run/n2 \
+  --tasks 30 --entities 6 --revoke-pct 20 --duration-sec 20 \
+  --bootstrap-initial --stats-out run/n2.stats
 ```
 
 ---
 
-## 5. Known Measured Boundaries & Limitation Disclosures
+## 6. Known Measured Boundaries & Limitation Disclosures
 
-1. **Linearizable downstream sink implementation**: The shared sink used in this verification round (`--mode sink`) is a single-process TCP RPC wrapper around `InMemoryLinearizableSink` intended to explicitly validate protocol-level per-bucket fencing, per-slot claiming, and mutually exclusive terminal semantics—not a highly available persistent consensus database.
-2. **Hardware flush latency dominance**: `fsync`-before-send durability ordering is protocol-enforced. Under macOS `F_FULLFSYNC` (p50 ≈ 3.86 ms) and Linux `fdatasync` (p50 ≈ 2.61 ms), per-slab durable throughput is bounded by the storage medium's real flush latency (25.5k rec/s and 32.9k rec/s in Bench 1 at 100 records/slab, respectively).
-3. **Controlled workload scale & time horizon**: Multi-process and 3-host scenarios focus on complete fault/recovery/observer closure across 120–180 tasks and do not yet cover long-running (multi-hour) sustained stress tests, real hardware power loss, or large clock jumps exceeding `clock_skew_seal_ms` (250 ms).
-4. **Coupling between clock/WAN latency and fencing thresholds**: Under the default `fence_timeout_ms=3000` and `clock_skew_seal_ms=250`, a high-RTT WAN node simultaneously experiencing disk flush stalls may trigger a conservative fence takeover (as observed in 3H-A). Cross-WAN deployments should size heartbeat and fencing timeout windows according to link RTT and disk `fsync` tail latency.
+1. **Runtime platform scope**: Bench 1–4, the terminal-outcome control, and live failover checks were executed on `macOS ARM64 (Apple Clang)`. The `Linux x86_64 (GCC 11.4)` check covers syntax check, strict compilation, tests, and CLI validation only; no Linux throughput or live-failover figures are claimed.
+2. **Shared sink form**: `--mode sink` is a single-process TCP RPC wrapper around `InMemoryLinearizableSink` for validating per-bucket fencing, per-slot claiming, and mutually exclusive terminal outcomes. It is not a highly available persistent consensus database.
+3. **Controlled workload scale**: Bench 4 and 4d use 108–180 task workloads over loopback. No multi-host WAN verification, multi-hour soak, real hardware power loss, or clock jump exceeding `clock_skew_seal_ms` (250 ms) is covered in this report.
+4. **Durability and loss model**: `fsync`-before-send ordering is protocol-enforced, so durable throughput is bounded by storage flush latency (Bench 1 `SlabFileBackend`: append `p50` 165.9 us, sync-flush `p50` 3,821.6 us). Bench 4c and 4d simulate packet loss (`15%`) and verify recovery; no storage-layer cross-replica write quorum exists, and unreplicated loss before peer propagation remains an explicit physical boundary.
+5. **Pre-existing toolchain warning**: `src/state_field.cpp:433` emits a GCC 11.4 `-Wmaybe-uninitialized` warning on untouched code and breaks the unmodified `-Werror` Linux test/benchmark build; this is disclosed in Section 4.3 rather than silently worked around.
+6. **No formal refinement claim**: these runtime measurements verify the C++20 prototype only and do not constitute a refinement proof from the TLA+ specifications.

@@ -51,16 +51,21 @@ PermitField::PermitField(PermitFieldConfig config) : config_(std::move(config)) 
 
 Result<PermitSlotLease> PermitField::try_acquire_slot(UtcMs now_utc_ms) {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!is_valid_ballot_node_id(config_.local_node_id)) {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || slots_.empty()) {
         return {{}, Status::Error(StatusCode::InvalidArgument)};
     }
-    for (auto& slot : slots_) {
+    const std::size_t n = slots_.size();
+    const std::size_t start = acquire_cursor_ % n;
+    for (std::size_t offset = 0U; offset < n; ++offset) {
+        const std::size_t idx = (start + offset) % n;
+        auto& slot = slots_[idx];
         if (slot.owner_node_id == config_.local_node_id && slot.sink_claim_confirmed &&
             !slot.in_flight) {
             const uint64_t lease_id = next_lease_id_++;
             slot.in_flight = true;
             slot.active_lease_id = lease_id;
             slot.acquired_utc_ms = now_utc_ms;
+            acquire_cursor_ = (idx + 1U) % n;
             return {PermitSlotLease{slot.slot_id, slot.slot_gen, slot.owner_node_id, now_utc_ms,
                                     lease_id},
                     Status::Ok()};
@@ -85,6 +90,9 @@ Status PermitField::release_slot(const PermitSlotLease& lease) {
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
     slot.acquired_utc_ms = 0LL;
+    if (slot.executions_since_claim < std::numeric_limits<uint32_t>::max()) {
+        ++slot.executions_since_claim;
+    }
     return Status::Ok();
 }
 
@@ -97,6 +105,9 @@ Status PermitField::confirm_slot_claim(SlotId slot_id, SlotGen slot_gen) {
     SlotState& slot = slots_[slot_id];
     if (slot.owner_node_id != config_.local_node_id || slot.slot_gen != slot_gen) {
         return Status::Error(StatusCode::StaleGeneration);
+    }
+    if (!slot.sink_claim_confirmed) {
+        slot.executions_since_claim = 0U;
     }
     slot.sink_claim_confirmed = true;
     return Status::Ok();
@@ -127,36 +138,28 @@ Result<PermitFluxRecord> PermitField::transfer_slot(SlotId slot_id, NodeId targe
 
     const SlotGen new_gen = next_ballot_above(slot.slot_gen, target_node_id);
     const uint64_t new_handoff = slot.slot_handoff_seq + 1ULL;
-    ++local_turn_;
     slot.owner_node_id = target_node_id;
     slot.last_from_node_id = config_.local_node_id;
-    slot.last_flux_turn = local_turn_;
+    slot.last_flux_turn = 0ULL;
     slot.slot_gen = new_gen;
     slot.slot_handoff_seq = new_handoff;
     slot.sink_claim_confirmed = false;
     slot.in_flight = false;
     slot.active_lease_id = 0ULL;
     slot.acquired_utc_ms = 0LL;
+    slot.executions_since_claim = 0U;
+    demand_cycle_dirty_ = true;
     if (const auto demand_it = peer_demands_.find(target_node_id);
         demand_it != peer_demands_.end() && demand_it->second.wanted_permits > 0U) {
         --demand_it->second.wanted_permits;
     }
 
     return {PermitFluxRecord{config_.local_node_id, target_node_id, slot_id, new_gen, new_handoff,
-                             local_turn_},
+                             0ULL},
             Status::Ok()};
 }
 
-Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
-    std::lock_guard<std::mutex> lock(mutex_);
-    if (flux.slot_id >= slots_.size() || !is_valid_ballot_node_id(flux.to_node_id) ||
-        ballot_owner(flux.slot_gen) != flux.to_node_id) {
-        return Status::Error(StatusCode::InvalidArgument);
-    }
-    if (!is_valid_ballot_node_id(flux.from_node_id)) {
-        return Status::Error(StatusCode::InvalidArgument);
-    }
-
+void PermitField::apply_flux_locked(const PermitFluxRecord& flux) {
     SlotState& slot = slots_[flux.slot_id];
     const auto cur_key = std::tie(slot.slot_gen, slot.slot_handoff_seq);
     const auto new_key = std::tie(flux.slot_gen, flux.slot_handoff_seq);
@@ -166,13 +169,36 @@ Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
         slot.last_flux_turn = flux.local_permit_turn;
         slot.slot_gen = flux.slot_gen;
         slot.slot_handoff_seq = flux.slot_handoff_seq;
-        // Unconditionally clear in-flight / claim state on any generation advance so
-        // an older same-node lease cannot linger across a higher generation round-trip.
         slot.sink_claim_confirmed = false;
         slot.in_flight = false;
         slot.active_lease_id = 0ULL;
         slot.acquired_utc_ms = 0LL;
+        slot.executions_since_claim = 0U;
+        if (flux.to_node_id == config_.local_node_id) {
+            demand_cycle_dirty_ = true;
+            local_demand_turn_ = std::max(local_demand_turn_, flux.local_permit_turn);
+        } else if (flux.from_node_id == config_.local_node_id) {
+            local_demand_turn_ = std::max(local_demand_turn_, flux.local_permit_turn);
+        }
+        if (flux.local_permit_turn > 0ULL) {
+            auto& served = served_peer_turns_[flux.to_node_id];
+            served = std::max(served, flux.local_permit_turn);
+            if (const auto dit = peer_demands_.find(flux.to_node_id);
+                dit != peer_demands_.end() && dit->second.local_permit_turn <= served) {
+                dit->second.wanted_permits = 0U;
+            }
+        }
     }
+}
+
+Status PermitField::absorb_flux(const PermitFluxRecord& flux) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (flux.slot_id >= slots_.size() || !is_valid_ballot_node_id(flux.to_node_id) ||
+        !is_valid_ballot_node_id(flux.from_node_id) ||
+        ballot_owner(flux.slot_gen) != flux.to_node_id) {
+        return Status::Error(StatusCode::InvalidArgument);
+    }
+    apply_flux_locked(flux);
     return Status::Ok();
 }
 
@@ -186,22 +212,36 @@ Status PermitField::absorb_flux_batch(std::span<const PermitFluxRecord> fluxes) 
         }
     }
     for (const auto& flux : fluxes) {
-        SlotState& slot = slots_[flux.slot_id];
-        const auto cur_key = std::tie(slot.slot_gen, slot.slot_handoff_seq);
-        const auto new_key = std::tie(flux.slot_gen, flux.slot_handoff_seq);
-        if (cur_key < new_key) {
-            slot.owner_node_id = flux.to_node_id;
-            slot.last_from_node_id = flux.from_node_id;
-            slot.last_flux_turn = flux.local_permit_turn;
-            slot.slot_gen = flux.slot_gen;
-            slot.slot_handoff_seq = flux.slot_handoff_seq;
-            slot.sink_claim_confirmed = false;
-            slot.in_flight = false;
-            slot.active_lease_id = 0ULL;
-            slot.acquired_utc_ms = 0LL;
-        }
+        apply_flux_locked(flux);
     }
     return Status::Ok();
+}
+
+PermitDemand PermitField::build_local_demand(uint32_t local_ready_work) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_valid_ballot_node_id(config_.local_node_id)) {
+        return PermitDemand{};
+    }
+    uint32_t local_owned = 0U;
+    for (const auto& slot : slots_) {
+        if (slot.owner_node_id == config_.local_node_id) {
+            ++local_owned;
+        }
+    }
+    const uint32_t max_additional =
+        (config_.c_max > local_owned) ? (config_.c_max - local_owned) : 0U;
+    const uint32_t deficit =
+        (local_ready_work > local_owned)
+            ? std::min<uint32_t>(local_ready_work - local_owned, max_additional)
+            : 0U;
+    if (deficit > 0U &&
+        (last_reported_deficit_ == 0U || deficit > last_reported_deficit_ ||
+         demand_cycle_dirty_)) {
+        ++local_demand_turn_;
+        demand_cycle_dirty_ = false;
+    }
+    last_reported_deficit_ = deficit;
+    return PermitDemand{config_.local_node_id, deficit, local_demand_turn_};
 }
 
 Status PermitField::update_demand(const PermitDemand& demand) {
@@ -212,9 +252,19 @@ Status PermitField::update_demand(const PermitDemand& demand) {
     if (fenced_peers_.find(demand.node_id) != fenced_peers_.end()) {
         return Status::Error(StatusCode::StaleGeneration);
     }
-    auto [it, inserted] = peer_demands_.emplace(demand.node_id, demand);
-    if (!inserted && demand.local_permit_turn > it->second.local_permit_turn) {
-        it->second = demand;
+    PermitDemand adjusted = demand;
+    if (const auto sit = served_peer_turns_.find(demand.node_id);
+        sit != served_peer_turns_.end() && demand.local_permit_turn <= sit->second) {
+        adjusted.wanted_permits = 0U;
+    }
+    auto [it, inserted] = peer_demands_.emplace(demand.node_id, adjusted);
+    if (!inserted) {
+        if (adjusted.local_permit_turn > it->second.local_permit_turn) {
+            it->second = adjusted;
+        } else if (adjusted.local_permit_turn == it->second.local_permit_turn &&
+                   adjusted.wanted_permits < it->second.wanted_permits) {
+            it->second.wanted_permits = adjusted.wanted_permits;
+        }
     }
     return Status::Ok();
 }
@@ -228,17 +278,23 @@ std::optional<PermitDemand> PermitField::peer_demand_for(NodeId peer_id) const {
     return it->second;
 }
 
-std::optional<NodeId> PermitField::select_demand_transfer_target() const {
-    std::lock_guard<std::mutex> lock(mutex_);
+std::optional<NodeId> PermitField::select_demand_target_locked() const {
     std::optional<NodeId> best_node;
     uint32_t best_wanted = 0U;
+    auto cyclic_rank = [cursor = transfer_peer_cursor_](NodeId id) noexcept -> uint64_t {
+        if (id > cursor) {
+            return static_cast<uint64_t>(id - cursor);
+        }
+        return static_cast<uint64_t>(id) + 0x100000000ULL;
+    };
     for (const auto& [node_id, demand] : peer_demands_) {
         if (node_id == config_.local_node_id || demand.wanted_permits == 0U ||
             fenced_peers_.find(node_id) != fenced_peers_.end()) {
             continue;
         }
         if (!best_node.has_value() || demand.wanted_permits > best_wanted ||
-            (demand.wanted_permits == best_wanted && node_id < *best_node)) {
+            (demand.wanted_permits == best_wanted &&
+             cyclic_rank(node_id) < cyclic_rank(*best_node))) {
             best_node = node_id;
             best_wanted = demand.wanted_permits;
         }
@@ -246,59 +302,177 @@ std::optional<NodeId> PermitField::select_demand_transfer_target() const {
     return best_node;
 }
 
-Result<PermitFluxRecord> PermitField::transfer_idle_slot_to_highest_demand() {
+std::optional<NodeId> PermitField::select_demand_transfer_target() const {
     std::lock_guard<std::mutex> lock(mutex_);
-    if (!is_valid_ballot_node_id(config_.local_node_id)) {
+    return select_demand_target_locked();
+}
+
+Result<PermitFluxRecord> PermitField::transfer_one_idle_slot_locked(uint32_t local_ready_work,
+                                                                    bool* was_surplus_out) {
+    if (!is_valid_ballot_node_id(config_.local_node_id) || slots_.empty()) {
         return {{}, Status::Error(StatusCode::InvalidArgument)};
     }
-
-    std::optional<NodeId> best_node;
-    uint32_t best_wanted = 0U;
-    for (const auto& [node_id, demand] : peer_demands_) {
-        if (node_id == config_.local_node_id || demand.wanted_permits == 0U ||
-            fenced_peers_.find(node_id) != fenced_peers_.end()) {
-            continue;
-        }
-        if (!best_node.has_value() || demand.wanted_permits > best_wanted ||
-            (demand.wanted_permits == best_wanted && node_id < *best_node)) {
-            best_node = node_id;
-            best_wanted = demand.wanted_permits;
-        }
-    }
+    const auto best_node = select_demand_target_locked();
     if (!best_node.has_value()) {
         return {{}, Status::Error(StatusCode::NoPermitAvailable)};
     }
 
-    for (auto& slot : slots_) {
+    uint32_t local_idle_confirmed = 0U;
+    for (const auto& slot : slots_) {
         if (slot.owner_node_id == config_.local_node_id && slot.sink_claim_confirmed &&
             !slot.in_flight) {
-            if (!can_advance_ballot(slot.slot_gen) ||
-                slot.slot_handoff_seq == std::numeric_limits<uint64_t>::max()) {
-                continue;
-            }
-            const NodeId target = *best_node;
-            const SlotGen new_gen = next_ballot_above(slot.slot_gen, target);
-            const uint64_t new_handoff = slot.slot_handoff_seq + 1ULL;
-            ++local_turn_;
-            slot.owner_node_id = target;
-            slot.last_from_node_id = config_.local_node_id;
-            slot.last_flux_turn = local_turn_;
-            slot.slot_gen = new_gen;
-            slot.slot_handoff_seq = new_handoff;
-            slot.sink_claim_confirmed = false;
-            slot.in_flight = false;
-            slot.active_lease_id = 0ULL;
-            slot.acquired_utc_ms = 0LL;
-            if (const auto demand_it = peer_demands_.find(target);
-                demand_it != peer_demands_.end() && demand_it->second.wanted_permits > 0U) {
-                --demand_it->second.wanted_permits;
-            }
-            return {PermitFluxRecord{config_.local_node_id, target, slot.slot_id, new_gen,
-                                     new_handoff, local_turn_},
-                    Status::Ok()};
+            ++local_idle_confirmed;
         }
     }
-    return {{}, Status::Error(StatusCode::NoPermitAvailable)};
+    if (local_idle_confirmed == 0U) {
+        return {{}, Status::Error(StatusCode::NoPermitAvailable)};
+    }
+    const bool has_surplus = (local_idle_confirmed > local_ready_work);
+    if (was_surplus_out != nullptr) {
+        *was_surplus_out = has_surplus;
+    }
+
+    const std::size_t n = slots_.size();
+    const std::size_t start = yield_cursor_ % n;
+    std::optional<std::size_t> best_idx;
+    uint32_t best_exec = 0U;
+    for (std::size_t offset = 0U; offset < n; ++offset) {
+        const std::size_t idx = (start + offset) % n;
+        const auto& slot = slots_[idx];
+        if (slot.owner_node_id != config_.local_node_id || !slot.sink_claim_confirmed ||
+            slot.in_flight) {
+            continue;
+        }
+        if (!can_advance_ballot(slot.slot_gen) ||
+            slot.slot_handoff_seq == std::numeric_limits<uint64_t>::max()) {
+            continue;
+        }
+        if (!has_surplus &&
+            slot.executions_since_claim < config_.min_work_quantum_before_yield) {
+            continue;
+        }
+        if (!best_idx.has_value() || slot.executions_since_claim > best_exec) {
+            best_idx = idx;
+            best_exec = slot.executions_since_claim;
+        }
+    }
+    if (!best_idx.has_value()) {
+        return {{}, Status::Error(StatusCode::NoPermitAvailable)};
+    }
+
+    SlotState& slot = slots_[*best_idx];
+    const NodeId target = *best_node;
+    const auto demand_it = peer_demands_.find(target);
+    const PermitTurn grant_turn =
+        (demand_it != peer_demands_.end()) ? demand_it->second.local_permit_turn : 0ULL;
+    const SlotGen new_gen = next_ballot_above(slot.slot_gen, target);
+    const uint64_t new_handoff = slot.slot_handoff_seq + 1ULL;
+    slot.owner_node_id = target;
+    slot.last_from_node_id = config_.local_node_id;
+    slot.last_flux_turn = grant_turn;
+    slot.slot_gen = new_gen;
+    slot.slot_handoff_seq = new_handoff;
+    slot.sink_claim_confirmed = false;
+    slot.in_flight = false;
+    slot.active_lease_id = 0ULL;
+    slot.acquired_utc_ms = 0LL;
+    slot.executions_since_claim = 0U;
+    yield_cursor_ = (*best_idx + 1U) % n;
+    transfer_peer_cursor_ = target;
+    demand_cycle_dirty_ = true;
+    if (demand_it != peer_demands_.end()) {
+        if (demand_it->second.wanted_permits > 0U) {
+            --demand_it->second.wanted_permits;
+        }
+        if (grant_turn > 0ULL) {
+            auto& served = served_peer_turns_[target];
+            if (grant_turn > served) {
+                served = grant_turn;
+            }
+        }
+    }
+    return {PermitFluxRecord{config_.local_node_id, target, slot.slot_id, new_gen, new_handoff,
+                             grant_turn},
+            Status::Ok()};
+}
+
+Result<PermitFluxRecord> PermitField::transfer_idle_slot_to_highest_demand(
+    uint32_t local_ready_work) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return transfer_one_idle_slot_locked(local_ready_work);
+}
+
+Result<std::vector<PermitFluxRecord>> PermitField::transfer_idle_slots_to_demands_durable(
+    uint32_t local_ready_work,
+    const std::function<Status(std::span<const PermitFluxRecord>, bool& appended_out)>& persist_fn,
+    bool* appended_on_error_out) {
+    if (appended_on_error_out != nullptr) {
+        *appended_on_error_out = false;
+    }
+    if (!persist_fn) {
+        return {{}, Status::Error(StatusCode::InvalidArgument)};
+    }
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto saved_slots = slots_;
+    const auto saved_demands = peer_demands_;
+    const auto saved_served = served_peer_turns_;
+    const std::size_t saved_yield_cursor = yield_cursor_;
+    const NodeId saved_peer_cursor = transfer_peer_cursor_;
+    const bool saved_dirty = demand_cycle_dirty_;
+
+    std::vector<PermitFluxRecord> transfers;
+    for (std::size_t step = 0U; step < slots_.size(); ++step) {
+        bool was_surplus = false;
+        auto res = transfer_one_idle_slot_locked(local_ready_work, &was_surplus);
+        if (!res.ok()) {
+            break;
+        }
+        transfers.push_back(res.value);
+        if (!was_surplus) {
+            break;
+        }
+    }
+    if (transfers.empty()) {
+        return {std::move(transfers), Status::Ok()};
+    }
+    bool appended = false;
+    const Status pst = persist_fn(transfers, appended);
+    if (!pst.ok()) {
+        if (!appended) {
+            slots_ = saved_slots;
+            peer_demands_ = saved_demands;
+            served_peer_turns_ = saved_served;
+            yield_cursor_ = saved_yield_cursor;
+            transfer_peer_cursor_ = saved_peer_cursor;
+            demand_cycle_dirty_ = saved_dirty;
+            return {{}, pst};
+        }
+        // Storage append already succeeded (flush_and_sync failed): keep live memory aligned
+        // with storage and signal caller to defer broadcast/GC until sync succeeds.
+        if (appended_on_error_out != nullptr) {
+            *appended_on_error_out = true;
+        }
+        return {std::move(transfers), pst};
+    }
+    return {std::move(transfers), Status::Ok()};
+}
+
+void PermitField::seed_demand_turn_floor(PermitTurn floor_turn) noexcept {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (floor_turn > local_demand_turn_) {
+        local_demand_turn_ = floor_turn;
+        demand_cycle_dirty_ = true;
+    }
+}
+
+void PermitField::mark_peer_fenced(NodeId failed_node_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_valid_ballot_node_id(failed_node_id) || failed_node_id == config_.local_node_id) {
+        return;
+    }
+    peer_demands_.erase(failed_node_id);
+    served_peer_turns_.erase(failed_node_id);
+    fenced_peers_.insert(failed_node_id);
 }
 
 void PermitField::clear_fenced_peer(NodeId node_id) {
@@ -306,46 +480,38 @@ void PermitField::clear_fenced_peer(NodeId node_id) {
     fenced_peers_.erase(node_id);
 }
 
-Result<NodeId> PermitField::select_takeover_owner(
-    SlotId slot_id,
-    std::span<const NodeId> alive_nodes) noexcept {
-    if (alive_nodes.empty()) {
-        return {kInvalidNodeId, Status::Error(StatusCode::InvalidArgument)};
+void PermitField::note_peer_boot_id(NodeId peer_id, uint64_t boot_id) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!is_valid_ballot_node_id(peer_id) || peer_id == config_.local_node_id || boot_id == 0ULL) {
+        return;
     }
+    auto [it, inserted] = peer_boot_ids_.emplace(peer_id, boot_id);
+    const bool was_fenced = (fenced_peers_.find(peer_id) != fenced_peers_.end());
+    if ((!inserted && boot_id > it->second) || (inserted && was_fenced)) {
+        it->second = boot_id;
+        peer_demands_.erase(peer_id);
+        served_peer_turns_.erase(peer_id);
+        fenced_peers_.erase(peer_id);
+    }
+}
 
-    // Validate all IDs and count unique alive nodes without heap allocation (strictly noexcept).
-    std::size_t unique_count = 0U;
-    for (std::size_t i = 0U; i < alive_nodes.size(); ++i) {
-        const NodeId id = alive_nodes[i];
-        if (!is_valid_ballot_node_id(id)) {
-            return {kInvalidNodeId, Status::Error(StatusCode::InvalidArgument)};
-        }
-        bool seen = false;
-        for (std::size_t j = 0U; j < i; ++j) {
-            if (alive_nodes[j] == id) {
-                seen = true;
-                break;
-            }
-        }
-        if (!seen) {
-            ++unique_count;
+std::vector<PermitFluxRecord> PermitField::unconfirmed_local_fluxes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<PermitFluxRecord> out;
+    if (!is_valid_ballot_node_id(config_.local_node_id)) {
+        return out;
+    }
+    for (const auto& slot : slots_) {
+        if (slot.owner_node_id == config_.local_node_id && !slot.sink_claim_confirmed) {
+            const NodeId from_id =
+                is_valid_ballot_node_id(slot.last_from_node_id) ? slot.last_from_node_id
+                                                                : slot.owner_node_id;
+            out.push_back(PermitFluxRecord{from_id, slot.owner_node_id, slot.slot_id,
+                                           slot.slot_gen, slot.slot_handoff_seq,
+                                           slot.last_flux_turn});
         }
     }
-
-    const std::size_t target_rank = static_cast<std::size_t>(slot_id) % unique_count;
-    NodeId prev_min = kInvalidNodeId;
-    NodeId selected = kInvalidNodeId;
-    for (std::size_t rank = 0U; rank <= target_rank; ++rank) {
-        NodeId next_min = std::numeric_limits<NodeId>::max();
-        for (NodeId id : alive_nodes) {
-            if (id > prev_min && id < next_min) {
-                next_min = id;
-            }
-        }
-        selected = next_min;
-        prev_min = next_min;
-    }
-    return {selected, Status::Ok()};
+    return out;
 }
 
 std::vector<PermitFluxRecord> PermitField::fence_failed_node(NodeId failed_node_id,
@@ -355,34 +521,31 @@ std::vector<PermitFluxRecord> PermitField::fence_failed_node(NodeId failed_node_
     std::lock_guard<std::mutex> lock(mutex_);
     std::vector<PermitFluxRecord> reclaimed;
     if (!is_valid_ballot_node_id(config_.local_node_id) ||
-        !is_valid_ballot_node_id(failed_node_id)) {
+        !is_valid_ballot_node_id(failed_node_id) ||
+        failed_node_id == config_.local_node_id) {
         return reclaimed;
     }
 
-    std::vector<NodeId> filtered_alive;
-    filtered_alive.reserve(alive_nodes.size());
+    bool local_is_alive = false;
     for (NodeId id : alive_nodes) {
         if (!is_valid_ballot_node_id(id)) {
             return {};
         }
-        if (id != failed_node_id) {
-            filtered_alive.push_back(id);
+        if (id == config_.local_node_id) {
+            local_is_alive = true;
         }
     }
-    if (filtered_alive.empty()) {
+    if (!local_is_alive) {
         return reclaimed;
     }
 
     // Purge cached demand from the fenced peer and block re-entry until confirmed rejoin.
     peer_demands_.erase(failed_node_id);
+    served_peer_turns_.erase(failed_node_id);
     fenced_peers_.insert(failed_node_id);
 
     for (auto& slot : slots_) {
         if (slot.owner_node_id != failed_node_id) {
-            continue;
-        }
-        const auto winner = select_takeover_owner(slot.slot_id, filtered_alive);
-        if (!winner.ok() || winner.value != config_.local_node_id) {
             continue;
         }
         if (!can_advance_ballot(slot.slot_gen) ||
@@ -391,19 +554,19 @@ std::vector<PermitFluxRecord> PermitField::fence_failed_node(NodeId failed_node_
         }
         const SlotGen new_gen = next_ballot_above(slot.slot_gen, config_.local_node_id);
         const uint64_t new_handoff = slot.slot_handoff_seq + 1ULL;
-        ++local_turn_;
         slot.owner_node_id = config_.local_node_id;
         slot.last_from_node_id = failed_node_id;
-        slot.last_flux_turn = local_turn_;
+        slot.last_flux_turn = 0ULL;
         slot.slot_gen = new_gen;
         slot.slot_handoff_seq = new_handoff;
         slot.in_flight = false;
         slot.active_lease_id = 0ULL;
         slot.sink_claim_confirmed = false;
         slot.acquired_utc_ms = 0LL;
+        slot.executions_since_claim = 0U;
 
         reclaimed.push_back(PermitFluxRecord{failed_node_id, config_.local_node_id, slot.slot_id,
-                                             new_gen, new_handoff, local_turn_});
+                                             new_gen, new_handoff, 0ULL});
     }
     return reclaimed;
 }

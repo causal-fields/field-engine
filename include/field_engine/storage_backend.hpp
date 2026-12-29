@@ -51,6 +51,11 @@ public:
     [[nodiscard]] virtual Result<std::vector<FieldSlab>> scan_segment(
         SegmentId segment_id) const = 0;
 
+    // Strictly read-only, non-mutating full integrity scan of all segments.
+    // Validates every sealed and active segment before returning; any corruption
+    // or I/O error returns immediately with zero partial slabs.
+    [[nodiscard]] virtual Result<std::vector<FieldSlab>> scan_slabs_readonly() const = 0;
+
     // Order-independent crash recovery: scans all checksum-valid FieldSlabs
     // and feeds each into the caller's monotone join callback.
     // Corruption semantics:
@@ -95,6 +100,7 @@ public:
     [[nodiscard]] Result<std::vector<SegmentDescriptor>> list_sealed_segments() const override;
     [[nodiscard]] Result<std::vector<FieldSlab>> scan_segment(
         SegmentId segment_id) const override;
+    [[nodiscard]] Result<std::vector<FieldSlab>> scan_slabs_readonly() const override;
     [[nodiscard]] Result<StorageRecoveryReport> recover(
         const std::function<Status(const FieldSlab&)>& on_slab) override;
     [[nodiscard]] Status reabsorb_and_unlink(
@@ -136,6 +142,7 @@ public:
     [[nodiscard]] Result<std::vector<SegmentDescriptor>> list_sealed_segments() const override;
     [[nodiscard]] Result<std::vector<FieldSlab>> scan_segment(
         SegmentId segment_id) const override;
+    [[nodiscard]] Result<std::vector<FieldSlab>> scan_slabs_readonly() const override;
     [[nodiscard]] Result<StorageRecoveryReport> recover(
         const std::function<Status(const FieldSlab&)>& on_slab) override;
     [[nodiscard]] Status reabsorb_and_unlink(

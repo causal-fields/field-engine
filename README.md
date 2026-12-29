@@ -4,32 +4,40 @@
 
 `field-engine` is a zero-external-dependency C++20 prototype engine for decentralized causal task scheduling and conserved concurrency control.
 
-> **Current stage: `v0.1.0-alpha` (Stage 3 C++20 core engine + Stage 4 single-host multi-process benchmarks and 3-host cross-architecture/WAN fault verification complete).**
-> All core `.cpp` modules and 12 unit/property/concurrency/regression test suites pass 12/12 with zero compiler warnings on both macOS `arm64` (Apple Clang 21.0.0, Release / ASan+UBSan) and Linux `x86_64` (G++ 11.4.0, Release / ASan+UBSan). Single-host Bench 1–4 and 3-host heterogeneous cluster (macOS `arm64` + Linux `x86_64` + WAN macOS `arm64`) real POSIX UDP / `SIGKILL` fault verification all pass. See [results/benchmarks.md](results/benchmarks.md) for full measured records and boundary disclosures.
+> **Status: sealed Stage 2.4 C++20 prototype.** On `macOS ARM64 (Apple Clang)`, 9/9 headers pass syntax checking, 20/20 unit/regression test groups pass in both Release and `ASan`/`UBSan` builds, Bench 1–4 (including 4a–4d) pass, and live 2-process UDP/TCP `SIGKILL` failover checks pass. On `Linux x86_64 (GCC 11.4)`, strict compilation of all 9 modified sources plus tests, node, and benchmark passes, 20/20 tests pass, and one pre-existing untouched-file warning is disclosed in [results/benchmarks.md](results/benchmarks.md). Full measured records and boundaries are in [results/benchmarks.md](results/benchmarks.md).
+
+Related repositories:
+
+- Formal specifications, axioms, and bounded model-checking records: [causal-fields/causal-queue-field](https://github.com/causal-fields/causal-queue-field)
+- Quota conservation field experiments: [causal-fields/conservation-field](https://github.com/causal-fields/conservation-field)
+
+No machine-checked refinement proof connects the TLA+ specifications in `causal-queue-field` to this C++20 prototype. Where bounded statistics are compared across checkers, agreement is statistics parity only—not state-graph isomorphism or edge-by-edge equivalence.
 
 ## Repository Rules & Architecture Documentation
 
-- Engineering & documentation rules: [AGENTS.md](AGENTS.md) (documentation honesty boundaries, domain-agnostic principles, anti-drift/anti-regression constraints, 2-round hard-fix cap, and privacy redlines)
-- Detailed architecture specification: [DESIGN.md](DESIGN.md) (unified `FieldSlab` frame format, dual storage backends, causal and time channels, fragmented UDP sync, and conserved permit field)
-- Benchmark & multi-host verification report: [results/benchmarks.md](results/benchmarks.md) (Evidence Tier 3/4 measured data, cross-architecture 3-host fault-injection records, and limitation disclosures)
+- Engineering & documentation rules: [AGENTS.md](AGENTS.md) (honesty boundaries, domain-agnostic principles, four evidence tiers, anti-drift constraints, 2-round hard-fix cap, privacy redlines, and pure field-theory anti-degeneration redlines)
+- Detailed architecture specification: [DESIGN.md](DESIGN.md) (unified `FieldSlab`, dual storage backends, lazy coalescing L1–L3, transport-agnostic sync over UDP/TCP, symmetric permit dispersion, and applicability boundaries)
+- Runtime benchmark & verification report: [results/benchmarks.md](results/benchmarks.md) (Tier 4 measured data, terminal-outcome controls, live failover checks, and limitation disclosures)
 
 ## Core Design Summary
 
-- **Unified Immutable `FieldSlab` (v2)**: In-memory snapshots, append-only disk segments (`Near`/`Far` dual horizons), and peer UDP synchronization reuse the same endian-safe v2 binary frame format and monotone join operator $\sqcup$ (uniformly rejecting `BucketId == 0` for valid records end-to-end), with zero WAL dual-write, zero separate tombstone files, and zero background full compaction trees.
-- **Dual Backends with Zero Algorithm Changes**: Supports `InMemoryBackend` (unbypassable cold-start observer guard and bounded sealed-segment eviction preserving the newest slabs) and `SlabFileBackend` (`.active` / `.slab` 32B `FSEL` authenticated seal footer + `O_EXCL` directory pre-scan preventing overwrites, strict-failure macOS `F_FULLFSYNC` / Linux `fdatasync`, write-failure rollback, directory-`fsync`-protected residual reabsorption `unlink`, torn-tail truncation permitted only on `.active` while `.slab` corruption and frame-boundary truncation hard-fail, and arbitrary-order $\sqcup$ crash recovery).
-- **Causal State Field & Native Time Channels**: Keyed primarily by `(EntityId, SeqNo)` to uniformly carry immediate causal streams, bounded-clock-skew 1-based delayed buckets (`due_bucket`, $|\Delta t| < \Delta_{\text{seal}}$), and DST-free pure-UTC periodic slots (`sched:<job_id>:<utc_slot_ts>`). Avoids causal deadlock via strict join-semilattice operators and associative hot-key coalescing (60B `RevokeTombstoneRecord`, deterministic closure, watermark-equivalent projection under GC pruning, and ordered revocation of `SupersededByCoalesce` tombstones), blocks pruned-bucket resurrection via `confirmed_gc_watermark_` while cleaning up retired entity lease remnants, and explicitly separates in-field semilattice convergence from downstream linearizable sink arbitration (`fence_bucket` proactive per-bucket fencing, per-slot claiming, exception-safe RAII rollback, and in-flight execution protection on revocation/GC).
-- **Decentralized Synchronization & Conserved Permits**: Endian-safe 88B UDP frames + zero-filled-coverage self-contained `HMAC-SHA256` + `boot_id` 1024-bit anti-replay window unified across UDP, reconnect, and unsettled-bound reports, MTU fragmentation with bounded reassembly table, unbypassable polymorphic `fsync`-before-send, mandatory `ColdStartObserver` with full atomic bootstrap promotion, Mass-1 ownership with `+2` hysteresis rebalancing, unconditional cross-generation `known_seq` merging, `Suspect -> TakingOver -> confirm_peer_fenced()` and `cluster_members`/`peer_sealed_bucket > 0` contiguous global GC watermark gating, plus cross-channel conserved concurrency permit pool `CMax` featuring `lease_id`-verified release, demand rejection for fenced peers, and `LocalPermitTurn` demand-decrement scheduling.
+- **Unified immutable `FieldSlab` (v2)**: In-memory snapshots, append-only disk segments (`Near`/`Far` horizons), and peer transport share the same endian-safe binary frame and monotone join operator $\sqcup$. Active-segment torn tails truncate at the last valid slab boundary; sealed-segment and mid-segment corruption return hard `Corruption`. No separate WAL dual-write, tombstone file, or background compaction tree exists.
+- **Dual backends, zero algorithm changes**: `InMemoryBackend` enforces a non-bypassable cold-start observer guard. `SlabFileBackend` provides group-commit `F_FULLFSYNC`/`fdatasync`, 32B `FSEL` authenticated seal footers, `O_EXCL` directory pre-scan, write-failure rollback, and directory-`fsync`-ordered residual reabsorption with `unlink`.
+- **Causal state field with lazy coalescing (L1–L3)**: `(EntityId, SeqNo, due_bucket)` coordinates carry immediate streams, bounded-clock-skew delayed buckets ($|\Delta t| < \Delta_{\text{seal}}$), and DST-free pure-UTC periodic slots (`sched:<job_id>:<utc_slot_ts>`). Hot-key dominance is derived lazily at read time from bucket-scoped 48B `CoalesceWatermarkRecord` witnesses (`witness_due_bucket`); `join` never eagerly mutates tasks into revocations. Entity-scoped monotonic cursors and per-entity `settled_seq` stay separate from bucket-scoped `pi_W` GC; cursor memory is $O(|E_{\text{active}}|)$.
+- **Symmetric leaderless permits & fencing**: A conserved `CMax` pool uses deterministic initial partitioning, `(slot_gen, slot_handoff_seq)` total-order flux, work-quantum hysteresis (`min_work_quantum_before_yield = 2`) with cyclic slot/peer dispersion, monotone demand turns with served-turn deduplication, and symmetric leaderless fence takeover arbitrated only by monotonic ballots and sink per-slot atomic claims.
+- **Compact heartbeats, relay gossip & streaming recovery sync**: Transport-agnostic authenticated framing runs over `--transport udp|tcp` (default `udp`) with MTU fragmentation/reassembly. Sync uses 84B `FrontierHeartbeat` payloads, 32B `SlabPullReq`, 24B `RecoverySyncReq`, a per-origin boot authority with relayed boot-id flag and verified WAL pull floors, streaming chunked read-only observer snapshots (`RecoverySyncSnap` plus bounded prefix chunks), and online GC watermark advancement that excludes a `Fenced` peer only when live progress was observed and no replication gap is known.
+- **Local WAL durability fail-stop boundary**: On any local WAL append/fsync failure (submission, outbound slab, inbound persistence, observer bootstrap, or shutdown), the node exits non-zero instead of continuing; surviving peers then fence and take over symmetrically. No storage-layer cross-replica write quorum exists, and loss of a locally written slab before peer propagation is an explicit physical boundary.
 
 ## Directory Layout
 
 ```text
 field-engine/
-├── AGENTS.md                           # Repository rules, anti-drift & anti-regression constraints
-├── DESIGN.md                           # C++20 architecture specification & verification benchmark plan
+├── AGENTS.md                           # Repository rules, anti-drift constraints & pure field-theory redlines
+├── DESIGN.md                           # C++20 architecture specification & applicability boundaries
 ├── README.md                           # This file (English)
 ├── README.zh-CN.md                     # Simplified Chinese README translation
 ├── CMakeLists.txt                      # CMake 3.16+ C++20 build configuration (supports ASan/UBSan)
-├── Makefile                            # Zero-dependency minimal Makefile (g++ / clang++, isolated build dirs)
+├── Makefile                            # Zero-dependency Makefile (g++ / clang++, isolated build dirs)
 ├── .gitignore
 ├── docs/
 │   └── zh-CN/                          # Simplified Chinese documentation translations
@@ -37,16 +45,19 @@ field-engine/
 │       ├── DESIGN.md
 │       └── results/
 │           └── benchmarks.md
+├── audit/
+│   └── field-theory/                   # Standalone field-theory audit scripts, terminal control & theory review
 ├── include/
 │   └── field_engine/
 │       ├── types.hpp                   # Core scalar types, node-disjoint ballot encoding & overflow checks, keys & status codes
 │       ├── crypto_crc.hpp              # Self-contained C++20 CRC32C and HMAC-SHA256 interfaces
 │       ├── field_slab.hpp              # Unified immutable FieldSlab binary header, 6 record types & join operator declarations
+│       ├── outcome_verifier.hpp        # Independent per-key expected-outcome verifier (A1 positive/negative controls)
 │       ├── storage_backend.hpp         # StorageBackend abstraction and InMemory/SlabFile backend declarations
-│       ├── state_field.hpp             # Causal state field, associative hot-key coalescing, periodic slots, GC watermark & dual-path barrier
-│       ├── permit_field.hpp            # Conserved permit field, totally ordered flux ledger, demand scheduling & deterministic single-takeover fencing
-│       ├── sync_protocol.hpp           # 88B UDP+HMAC frames, 1024-bit anti-replay, fragmentation/reassembly & GC gating
-│       └── sink_interface.hpp          # Linearizable sink interface with per-bucket fencing, per-slot claiming & revoke/GC in-flight protection
+│       ├── state_field.hpp             # Causal state field, lazy coalescing L1–L3, periodic slots, GC watermark & dual-path barrier
+│       ├── permit_field.hpp            # Conserved permit field, totally ordered flux ledger, demand turns & symmetric leaderless takeover
+│       ├── sync_protocol.hpp           # 88B authenticated frames, 1024-bit anti-replay, fragmentation, relay gossip & recovery sync
+│       └── sink_interface.hpp          # Linearizable sink interface with per-bucket fencing, per-slot claiming & in-flight protection
 ├── src/
 │   ├── CMakeLists.txt
 │   ├── crypto_crc.cpp
@@ -58,21 +69,21 @@ field-engine/
 │   └── sink_interface.cpp
 ├── tests/
 │   ├── CMakeLists.txt
-│   └── test_field_engine.cpp           # 12 unit, semilattice property, concurrency, EFBIG rollback, FSEL seal check & 3-node E2E regression tests
+│   └── test_field_engine.cpp           # 20 unit, semilattice property, WAL fail-stop, audit & regression test groups
 ├── benchmarks/
 │   ├── CMakeLists.txt
-│   ├── field_engine_node.cpp           # Standalone OS process node (real POSIX UDP sync + shared TCP LinearizableSink service)
-│   └── bench_field_engine.cpp          # Bench 1–4 throughput, horizon GC, concurrency race & local 3-process fault cluster driver
+│   ├── field_engine_node.cpp           # Standalone OS process node (UDP/TCP peer mesh + TCP sink service, WAL fail-stop)
+│   └── bench_field_engine.cpp          # Bench 1–4 driver (4a–4d, terminal outcome controls)
 └── results/
-    └── benchmarks.md                   # Sanitized benchmark report (single-host Bench 1–4 + 3-host cross-arch/WAN fault verification)
+    └── benchmarks.md                   # Sanitized runtime benchmark and verification report
 ```
 
 ## Cross-Platform & Zero-Dependency Build
 
-Target platforms and compilers (depends only on C++20 STL + POSIX API; no external libraries such as OpenSSL or Boost):
+Target platforms (C++20 standard library + POSIX APIs only; no OpenSSL or Boost):
 
-- macOS: `arm64`, Apple Clang 21+, `F_FULLFSYNC`
-- Linux: `x86_64`, GCC 11.4+ / Clang, `fdatasync`
+- `macOS ARM64 (Apple Clang)` with `F_FULLFSYNC`
+- `Linux x86_64 (GCC 11.4)` with `fdatasync`
 
 ### Option 1: CMake
 
@@ -88,29 +99,32 @@ cmake --build build-san -j
 ctest --test-dir build-san --output-on-failure
 ```
 
-### Option 2: Zero-Dependency Makefile (for environments with only g++/clang++ and make)
+### Option 2: Zero-Dependency Makefile
 
 ```bash
-# Default clang++ (macOS Apple Clang); on Linux, switch explicitly with CXX=g++
-make all && make test && make asan-test && make bench
-make CXX=g++ all && make CXX=g++ test && make CXX=g++ asan-test && make CXX=g++ bench
+# Default clang++; on Linux switch explicitly with CXX=g++
+make all && make header-check && make test && make asan-test && make bench
+make CXX=g++ header-check && make CXX=g++ test
 ```
 
-## Verification Status (Evidence Tier 3 / 4)
+## Verification Status (Evidence Tier 4: Prototype Runtime Measurement)
 
-See [results/benchmarks.md](results/benchmarks.md) for full raw metrics, reproduction commands, and test boundaries.
+See [results/benchmarks.md](results/benchmarks.md) for full raw metrics, commands, and test boundaries.
 
 | Verification Item | Evidence Tier | Status | Key Measured Summary |
 | --- | --- | --- | --- |
-| Unit tests, property tests & `ASan`/`UBSan` | Tier 3 | **PASS (12/12)** | macOS `arm64` (Apple Clang 21.0.0) & Linux `x86_64` (G++ 11.4.0) Release / ASan+UBSan all pass, zero warnings |
-| Bench 1: Unified `FieldSlab` storage & hot-key coalescing | Tier 4 | **PASS** | `InMemory` 2.96M / 2.00M rec/s; `SlabFile` (with flush) 25.5k / 32.9k rec/s; hot-key coalescing 5,000 -> 50 winners, 4,950 revoked |
-| Bench 2: Near/Far isolation, residual reabsorption & GC | Tier 4 | **PASS** | `unlink` 11 Near segments, 1 Far segment intact, 80.2% disk space reclaimed, 40 live tasks recovered, 0 pruned-bucket resurrections |
-| Bench 3: Concurrent execution vs. revocation race & fencing | Tier 4 | **PASS** | 2,000 tasks at 677k / 516k ops/s; 0 dual outcomes, 0 duplicate executions, 200 stale generations all rejected, 16/16 permits conserved |
-| Bench 4: Single-host 3-process real UDP fault cluster | Tier 4 | **PASS** | Steady state (180/180), `SIGKILL` disk recovery (144/144), in-memory observer + 15% packet loss (120/120) all pass; mandatory post-shutdown terminal audit & exact `SETTLED_KEYS` match, zero safety violations |
-| 3-host cross-architecture / WAN heterogeneous fault cluster (3H-A/B/C) | Tier 4 | **PASS** | macOS `arm64` + Linux `x86_64` + WAN macOS `arm64` (`--mtu 1200` fragmentation/reassembly): 3H-A (180/180), 3H-B Linux `SIGKILL` disk recovery (144/144, 10 slabs recovered, 5 crash replays idempotently rejected), 3H-C WAN in-memory observer + 10% packet loss (120/120, 2 premature writes blocked, 27 ms full 7-component verified bootstrap); exact post-shutdown terminal `STATS` + `SETTLED_KEYS` match across all scenarios, 0 dual outcomes / 0 duplicate executions / 0 HMAC failures / 16/16 permits conserved |
+| Header check, unit/regression tests & `ASan`/`UBSan` | Tier 4 | **PASS** | 9/9 headers pass; 20/20 test groups pass in Release and `ASan`/`UBSan` on `macOS ARM64 (Apple Clang)`; 20/20 pass on `Linux x86_64 (GCC 11.4)` under strict compilation of all 9 modified files |
+| Bench 1: `FieldSlab` codec, join, storage & hot-key coalescing | Tier 4 | **PASS** | `encode` 1,065,371.7 / `decode` 2,148,477.6 rec/s; `state_join` 2,199,816.6 rec/s; `SlabFile` 25,616.3 rec/s; coalescing 5,000 submissions, 4,950 superseded, 50 winners |
+| Bench 2: Near/Far isolation, residual reabsorption & GC | Tier 4 | **PASS** | 11 Near segments unlinked, 1 Far segment untouched, 119,440 → 23,704 bytes, 95,736 bytes reclaimed, 40 live tasks recovered, 0 resurrected pruned buckets |
+| Bench 3: Execute-vs-revoke race & permit conservation | Tier 4 | **PASS** | 2,000 tasks, 1,777 executed / 223 revoked, 174,111.8 ops/s, 100 entities verified, 0 dual outcomes, 0 duplicates, 200 stale attempts rejected, 16/16 permits conserved |
+| Bench 4: 3-process real POSIX UDP fault cluster (4a–4d) | Tier 4 | **PASS** | 4a 180/180; 4b 144/144; 4c 120/120; 4d 108/108 at `c_max=1` and `c_max=2` (online GC watermark advances 9 and 10) |
+| Terminal-outcome control (`audit/field-theory/run.py --terminal`) | Tier 4 | **PASS** | Baseline `judge_exit=0` with 0 mismatches; swapped-outcome negative control `judge_exit=1` detecting 2 mismatches |
+| Live 2-process failover (UDP & TCP) | Tier 4 | **PASS** | UDP `SIGKILL` failover 56/56; TCP `SIGKILL` failover 56/56 and restart/reconnect 68/68 under `ASan`/`UBSan` with 0 sanitizer errors |
+| Linux x86_64 (GCC 11.4) cross-platform check | Tier 4 | **PASS with disclosure** | Strict compile of all 9 modified sources + tests/node/bench exit 0; 20/20 tests pass; pre-existing untouched `src/state_field.cpp:433` warning disclosed in report |
 
-## Explicit Non-Goals
+## Explicit Non-Goals & Boundaries
 
 - Makes no claim to replace any existing message middleware, cron/scheduling framework, time-series database, or strongly consistent coordination service.
-- v0.1 does not include a Web UI, multi-protocol proxy layer, local-timezone/DST cron parser, or dynamic scripting runtime.
-- Makes no out-of-bounds safety guarantees when a linearizable downstream sink is absent or when the bounded clock-skew assumption is violated.
+- Claims no machine-checked refinement proof from the TLA+ formal specifications; statistics parity is not state-graph isomorphism.
+- MVP v0.1 does not include a Web UI, multi-protocol proxy layer, local-timezone/DST cron parser, or dynamic scripting runtime.
+- Makes no safety guarantee without a linearizable downstream sink or outside the bounded clock-skew assumption; no cross-replica write quorum masks local crash loss.

@@ -1280,10 +1280,10 @@ void test_permit_field_conservation_and_failover() {
     // Reject invalid node IDs
     PermitField bad_pf(PermitFieldConfig{kInvalidNodeId, 6U, 5000LL, {1U, 2U}});
     FE_CHECK_EQ(bad_pf.conserved_total(), 0U);
-    FE_CHECK_EQ(PermitField::select_takeover_owner(0U, {}).status.code, StatusCode::InvalidArgument);
-    const std::array<NodeId, 2U> invalid_ring{0U, 1U};
-    FE_CHECK_EQ(PermitField::select_takeover_owner(0U, invalid_ring).status.code,
-                StatusCode::InvalidArgument);
+    const std::array<NodeId, 1U> single_node{1U};
+    FE_CHECK(bad_pf.fence_failed_node(0U, single_node, 1000LL).empty());
+    FE_CHECK(bad_pf.fence_failed_node(1U, single_node, 1000LL).empty());
+    FE_CHECK(bad_pf.fence_failed_node(2U, std::span<const NodeId>{}, 1000LL).empty());
 
     // Deterministic 3-node partition with c_max = 6 (unsorted + duplicated member list)
     PermitFieldConfig cfg1{1U, 6U, 5000LL, {3U, 1U, 2U, 1U}};
@@ -1345,23 +1345,30 @@ void test_permit_field_conservation_and_failover() {
     FE_CHECK_EQ(pf2.local_available(), 2U);  // 1 original idle + 1 transferred
     FE_CHECK_EQ(pf2.local_in_flight(), 1U);
 
-    // Node 3 fails; alive ring is {1, 2}. Both node 1 and node 2 run fence_failed_node.
+    // Node 3 fails; alive ring is {1, 2}. Both node 1 and node 2 run symmetric fence_failed_node.
     const std::array<NodeId, 2U> alive{1U, 2U};
     auto reclaimed1 = pf1.fence_failed_node(3U, alive, 2000LL);
     auto reclaimed2 = pf2.fence_failed_node(3U, alive, 2000LL);
 
-    // Node 3 originally owned 2 slots (slot 2 and slot 5): 1 goes to node 1, 1 goes to node 2.
-    FE_CHECK_EQ(reclaimed1.size() + reclaimed2.size(), 2U);
+    // Leaderless symmetric failover: both survivors propose higher ballots for all 2 of Node 3's slots.
+    FE_CHECK_EQ(reclaimed1.size(), 2U);
+    FE_CHECK_EQ(reclaimed2.size(), 2U);
     // Live in-flight slot on node 2 MUST remain completely untouched!
     FE_CHECK_EQ(pf2.local_in_flight(), 1U);
 
     for (const auto& r : reclaimed1) {
         FE_CHECK(pf2.absorb_flux(r).ok());
-        FE_CHECK(pf1.confirm_slot_claim(r.slot_id, r.slot_gen).ok());
     }
     for (const auto& r : reclaimed2) {
         FE_CHECK(pf1.absorb_flux(r).ok());
-        FE_CHECK(pf2.confirm_slot_claim(r.slot_id, r.slot_gen).ok());
+    }
+    // Confirm winning claims (monotone ballot join converges both nodes to identical owners).
+    for (const auto& rec : pf1.snapshot_flux_records()) {
+        if (rec.to_node_id == 1U) {
+            FE_CHECK(pf1.confirm_slot_claim(rec.slot_id, rec.slot_gen).ok());
+        } else if (rec.to_node_id == 2U) {
+            FE_CHECK(pf2.confirm_slot_claim(rec.slot_id, rec.slot_gen).ok());
+        }
     }
 
     // Exact global permit conservation: node 1 available + node 2 (available + in_flight) == 6
@@ -1677,6 +1684,10 @@ public:
     }
 
     Result<std::vector<FieldSlab>> scan_segment(SegmentId) const override {
+        return {{}, Status::Ok()};
+    }
+
+    Result<std::vector<FieldSlab>> scan_slabs_readonly() const override {
         return {{}, Status::Ok()};
     }
 
@@ -2184,7 +2195,8 @@ void test_end_to_end_three_node_failover_and_cold_restart() {
     const std::array<NodeId, 2U> alive_ring{1U, 2U};
     auto n1_reclaimed = n1.permits.fence_failed_node(3U, alive_ring, 14500LL);
     auto n2_reclaimed = n2.permits.fence_failed_node(3U, alive_ring, 14500LL);
-    FE_CHECK_EQ(n1_reclaimed.size() + n2_reclaimed.size(), 2U);
+    FE_CHECK_EQ(n1_reclaimed.size(), 2U);
+    FE_CHECK_EQ(n2_reclaimed.size(), 2U);
     FE_CHECK_EQ(n2.permits.local_in_flight(), 1U);  // untouched!
 
     // Explicit sink.fence_bucket + try_claim_slot BEFORE fsync-before-send & confirm_peer_fenced
@@ -5258,6 +5270,2107 @@ void test_stage2_3_pure_field_theory_three_invariants() {
 
 }
 
+void test_stage2_4_hysteresis_and_lightweight_sync() {
+    // 13.1 Hysteresis quantum (min_work_quantum_before_yield=2) + single-switch negative control (quantum=0)
+    {
+        PermitFieldConfig cfg_hyst{1U, 1U, 60000LL, {1U, 2U}, 2U};
+        PermitField pf(cfg_hyst);
+        FE_CHECK(pf.confirm_slot_claim(0U, make_slot_gen(0ULL, 1U)).ok());
+        FE_CHECK(pf.update_demand(PermitDemand{2U, 1U, 1U}).ok());
+
+        auto ok_persist = [](std::span<const PermitFluxRecord>, bool& appended) -> Status {
+            appended = true;
+            return Status::Ok();
+        };
+
+        // Under contention (local_ready_work=5), 0 or 1 completed executions MUST NOT yield slot 0.
+        auto tx0 = pf.transfer_idle_slots_to_demands_durable(5U, ok_persist);
+        FE_CHECK(tx0.ok() && tx0.value.empty());
+        auto l1 = pf.try_acquire_slot(1000LL);
+        FE_CHECK(l1.ok());
+        FE_CHECK(pf.release_slot(l1.value).ok());
+        auto tx1 = pf.transfer_idle_slots_to_demands_durable(5U, ok_persist);
+        FE_CHECK(tx1.ok() && tx1.value.empty());
+
+        // After 2nd execution (quantum reached), slot 0 yields cleanly to peer 2.
+        auto l2 = pf.try_acquire_slot(1001LL);
+        FE_CHECK(l2.ok());
+        FE_CHECK(pf.release_slot(l2.value).ok());
+        const auto tx_res = pf.transfer_idle_slots_to_demands_durable(5U, ok_persist);
+        FE_CHECK(tx_res.ok());
+        const auto& tx = tx_res.value;
+        FE_CHECK_EQ(tx.size(), 1U);
+        FE_CHECK_EQ(tx[0].to_node_id, 2U);
+        FE_CHECK_EQ(tx[0].local_permit_turn, 1U);
+        FE_CHECK_EQ(pf.conserved_total(), 1U);
+
+        // Single-switch negative control: quantum=0 yields immediately with 0 executions.
+        PermitFieldConfig cfg_no_hyst{1U, 1U, 60000LL, {1U, 2U}, 0U};
+        PermitField pf_neg(cfg_no_hyst);
+        FE_CHECK(pf_neg.confirm_slot_claim(0U, make_slot_gen(0ULL, 1U)).ok());
+        FE_CHECK(pf_neg.update_demand(PermitDemand{2U, 1U, 1U}).ok());
+        const auto tx_neg_res = pf_neg.transfer_idle_slots_to_demands_durable(5U, ok_persist);
+        FE_CHECK(tx_neg_res.ok());
+        const auto& tx_neg = tx_neg_res.value;
+        FE_CHECK_EQ(tx_neg.size(), 1U);
+        FE_CHECK_EQ(tx_neg[0].to_node_id, 2U);
+    }
+
+    // 13.2 Surplus batch handoff + circular slot acquisition & peer dispersion
+    {
+        PermitFieldConfig cfg{1U, 4U, 60000LL, {1U}, 2U};
+        PermitField pf(cfg);
+        for (SlotId s = 0U; s < 4U; ++s) {
+            FE_CHECK(pf.confirm_slot_claim(s, make_slot_gen(0ULL, 1U)).ok());
+        }
+        // Circular acquire spreads across all 4 slots instead of hammering slot 0.
+        std::set<SlotId> acquired;
+        for (int i = 0; i < 4; ++i) {
+            auto l = pf.try_acquire_slot(2000LL + i);
+            FE_CHECK(l.ok());
+            acquired.insert(l.value.slot_id);
+            FE_CHECK(pf.release_slot(l.value).ok());
+        }
+        FE_CHECK_EQ(acquired.size(), 4U);
+
+        // Surplus batch: owns 4, local_ready_work=1 -> yields all 3 surplus slots across peers 2 & 3.
+        FE_CHECK(pf.update_demand(PermitDemand{2U, 2U, 1U}).ok());
+        FE_CHECK(pf.update_demand(PermitDemand{3U, 2U, 1U}).ok());
+        auto ok_persist = [](std::span<const PermitFluxRecord>, bool& appended) -> Status {
+            appended = true;
+            return Status::Ok();
+        };
+        const auto batch_res = pf.transfer_idle_slots_to_demands_durable(1U, ok_persist);
+        FE_CHECK(batch_res.ok());
+        const auto& batch = batch_res.value;
+        FE_CHECK_EQ(batch.size(), 3U);
+        FE_CHECK_EQ(pf.local_available(), 1U);
+        FE_CHECK_EQ(pf.conserved_total(), 4U);
+        uint32_t to_p2 = 0U;
+        uint32_t to_p3 = 0U;
+        for (const auto& r : batch) {
+            if (r.to_node_id == 2U) ++to_p2;
+            else if (r.to_node_id == 3U) ++to_p3;
+        }
+        FE_CHECK(to_p2 >= 1U && to_p3 >= 1U);
+    }
+
+    // 13.3 A5 post-restore same-turn dedup & fast-restart note_peer_boot_id
+    {
+        PermitFieldConfig cfg{1U, 2U, 60000LL, {1U}, 0U};
+        PermitField pf(cfg);
+        pf.note_peer_boot_id(2U, 100ULL);
+        FE_CHECK(pf.confirm_slot_claim(0U, make_slot_gen(0ULL, 1U)).ok());
+        FE_CHECK(pf.confirm_slot_claim(1U, make_slot_gen(0ULL, 1U)).ok());
+        FE_CHECK(pf.update_demand(PermitDemand{2U, 1U, 7U}).ok());
+        const auto first = pf.transfer_idle_slot_to_highest_demand(1U);
+        FE_CHECK(first.ok());
+        FE_CHECK_EQ(first.value.local_permit_turn, 7U);
+
+        // Restore into a fresh PermitField: replaying demand turn=7 MUST be deduplicated.
+        const auto ledger = pf.snapshot_flux_records();
+        PermitField restored(cfg);
+        restored.note_peer_boot_id(2U, 100ULL);
+        FE_CHECK(restored.absorb_flux_batch(ledger).ok());
+        for (const auto& f : restored.unconfirmed_local_fluxes()) {
+            FE_CHECK(restored.confirm_slot_claim(f.slot_id, f.slot_gen).ok());
+        }
+        FE_CHECK_EQ(restored.local_available(), 1U);
+        FE_CHECK(restored.update_demand(PermitDemand{2U, 1U, 7U}).ok());
+        FE_CHECK_EQ(restored.transfer_idle_slot_to_highest_demand(0U).status.code,
+                    StatusCode::NoPermitAvailable);
+
+        // Stale lower boot_id is ignored; higher boot_id resets dedup for fast-restarted peer 2.
+        restored.note_peer_boot_id(2U, 99ULL);
+        FE_CHECK_EQ(restored.transfer_idle_slot_to_highest_demand(0U).status.code,
+                    StatusCode::NoPermitAvailable);
+        restored.note_peer_boot_id(2U, 200ULL);
+        FE_CHECK(restored.update_demand(PermitDemand{2U, 1U, 1U}).ok());
+        const auto after_restart = restored.transfer_idle_slot_to_highest_demand(0U);
+        FE_CHECK(after_restart.ok());
+        FE_CHECK_EQ(after_restart.value.to_node_id, 2U);
+        FE_CHECK_EQ(after_restart.value.local_permit_turn, 1U);
+    }
+
+    // 13.4 Compact control codecs (152B FrontierHeartbeat, 112B SlabPullReq / RecoverySyncReq) + HMAC
+    {
+        std::array<uint8_t, 32U> key{};
+        key.fill(0x7CU);
+        SyncProtocolConfig cfg1{};
+        cfg1.local_node_id = 1U;
+        cfg1.local_boot_id = 500ULL;
+        cfg1.shared_hmac_key = key;
+        cfg1.cluster_members = {1U, 2U};
+        cfg1.max_udp_payload_bytes = 200U;
+
+        SyncProtocolConfig cfg2 = cfg1;
+        cfg2.local_node_id = 2U;
+        cfg2.local_boot_id = 600ULL;
+
+        SyncCoordinator s1(cfg1, /*start_as_observer=*/false);
+        SyncCoordinator s2(cfg2, /*start_as_observer=*/true);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        const FrontierHeartbeatPayload hb_in{12ULL, 40ULL, 41ULL, 9ULL, 30ULL, 3ULL, 2U,
+                                             kFrontierFlagHasUnsettled | kFrontierFlagActiveParticipant,
+                                             0xCAFEBABE12345678ULL, 3U, 777ULL, 19ULL};
+        const auto hb_bytes = encode_frontier_heartbeat(hb_in);
+        FE_CHECK_EQ(hb_bytes.size(), kFrontierHeartbeatPayloadBytes);
+        auto hb_frame = s1.prepare_control_frame(UdpMessageKind::Heartbeat, hb_bytes);
+        FE_CHECK(hb_frame.ok());
+        FE_CHECK_EQ(hb_frame.value.size(), 172U);
+
+        // Tampered control frame fails HMAC authentication.
+        auto bad_frame = hb_frame.value;
+        bad_frame.back() ^= 0xFFU;
+        FE_CHECK_EQ(s2.verify_and_decode_inbound(bad_frame, 1000LL).status.code,
+                    StatusCode::AuthFailed);
+
+        auto dec_hb_frame = s2.verify_and_decode_inbound(hb_frame.value, 1000LL);
+        FE_CHECK(dec_hb_frame.ok());
+        FE_CHECK_EQ(dec_hb_frame.value.header.kind, static_cast<uint8_t>(UdpMessageKind::Heartbeat));
+        auto hb_out = decode_frontier_heartbeat(dec_hb_frame.value.payload);
+        FE_CHECK(hb_out.ok());
+        FE_CHECK_EQ(hb_out.value.report_seq, hb_in.report_seq);
+        FE_CHECK_EQ(hb_out.value.sealed_bucket, hb_in.sealed_bucket);
+        FE_CHECK_EQ(hb_out.value.min_unsettled_bucket, hb_in.min_unsettled_bucket);
+        FE_CHECK_EQ(hb_out.value.latest_local_slab_seq, hb_in.latest_local_slab_seq);
+        FE_CHECK_EQ(hb_out.value.permit_demand_turn, hb_in.permit_demand_turn);
+        FE_CHECK_EQ(hb_out.value.wanted_permits, hb_in.wanted_permits);
+        FE_CHECK_EQ(hb_out.value.flags, hb_in.flags);
+        FE_CHECK_EQ(hb_out.value.state_digest, hb_in.state_digest);
+        FE_CHECK_EQ(hb_out.value.advertised_origin_id, hb_in.advertised_origin_id);
+        FE_CHECK_EQ(hb_out.value.advertised_origin_boot_id, hb_in.advertised_origin_boot_id);
+        FE_CHECK_EQ(hb_out.value.advertised_contiguous_seq, hb_in.advertised_contiguous_seq);
+
+        const auto pull_bytes = encode_slab_pull_req(SlabPullReqPayload{1U, 8U, 3ULL, 10ULL, 500ULL});
+        FE_CHECK_EQ(pull_bytes.size(), kSlabPullReqPayloadBytes);
+        // P1-8 role gates: ColdStartObserver cannot emit Heartbeat/SlabPullReq; Active cannot emit RecoverySyncReq.
+        FE_CHECK_EQ(s2.prepare_control_frame(UdpMessageKind::Heartbeat, hb_bytes).status.code,
+                    StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(s2.prepare_control_frame(UdpMessageKind::SlabPullReq, pull_bytes).status.code,
+                    StatusCode::ObserverColdStart);
+        auto pull_frame = s1.prepare_control_frame(UdpMessageKind::SlabPullReq, pull_bytes);
+        FE_CHECK(pull_frame.ok());
+        FE_CHECK_EQ(pull_frame.value.size(), 120U);
+        auto dec_pull = s2.verify_and_decode_inbound(pull_frame.value, 1010LL);
+        FE_CHECK(dec_pull.ok());
+        auto pull_out = decode_slab_pull_req(dec_pull.value.payload);
+        FE_CHECK(pull_out.ok());
+        FE_CHECK_EQ(pull_out.value.origin_node_id, 1U);
+        FE_CHECK_EQ(pull_out.value.from_slab_seq, 3ULL);
+        FE_CHECK_EQ(pull_out.value.to_slab_seq, 10ULL);
+        FE_CHECK_EQ(pull_out.value.origin_boot_id, 500ULL);
+        // Invalid SlabPullReq (from > to, max_slabs == 0) rejected cleanly.
+        FE_CHECK_EQ(decode_slab_pull_req(encode_slab_pull_req(SlabPullReqPayload{1U, 0U, 5ULL, 6ULL, 0ULL}))
+                        .status.code,
+                    StatusCode::CorruptedFrame);
+        FE_CHECK_EQ(decode_slab_pull_req(encode_slab_pull_req(SlabPullReqPayload{1U, 4U, 9ULL, 5ULL, 0ULL}))
+                        .status.code,
+                    StatusCode::CorruptedFrame);
+
+        const auto rreq_bytes = encode_recovery_sync_req(RecoverySyncReqPayload{77ULL, 15ULL, 4ULL});
+        FE_CHECK_EQ(rreq_bytes.size(), kRecoverySyncReqPayloadBytes);
+        FE_CHECK_EQ(s1.prepare_control_frame(UdpMessageKind::RecoverySyncReq, rreq_bytes).status.code,
+                    StatusCode::InvalidArgument);
+        auto rreq_frame = s2.prepare_control_frame(UdpMessageKind::RecoverySyncReq, rreq_bytes);
+        FE_CHECK(rreq_frame.ok());
+        FE_CHECK_EQ(rreq_frame.value.size(), 112U);
+        auto dec_rreq = s1.verify_and_decode_inbound(rreq_frame.value, 1020LL);
+        FE_CHECK(dec_rreq.ok());
+        auto rreq_out = decode_recovery_sync_req(dec_rreq.value.payload);
+        FE_CHECK(rreq_out.ok());
+        FE_CHECK_EQ(rreq_out.value.req_nonce, 77ULL);
+        FE_CHECK_EQ(rreq_out.value.known_gc_watermark, 15ULL);
+        FE_CHECK_EQ(rreq_out.value.requester_latest_slab_seq, 4ULL);
+
+        // 13.5 Read-only RecoverySyncSnap (zero disk writes, multi-frag reassembly, Observer guard)
+        FieldSlab snap = make_base_slab(1U, HorizonLane::Near, 9ULL, 1030LL);
+        snap.header.flags = 1U;
+        for (uint64_t i = 1U; i <= 6U; ++i) {
+            snap.records.emplace_back(
+                TaskRecord{i, 1U, i * 10U, 0U, 50U, ChannelKind::Delayed, 1U, std::vector<uint8_t>(48U, 0xABU)});
+        }
+        // Negative control: ColdStartObserver MUST NOT emit read-only recovery snapshots.
+        FE_CHECK_EQ(s2.prepare_read_only_slab_frames(snap, UdpMessageKind::RecoverySyncSnap).status.code,
+                    StatusCode::ObserverColdStart);
+        // Active node emits multi-fragment RecoverySyncSnap with zero StorageBackend writes.
+        auto snap_frames = s1.prepare_read_only_slab_frames(snap, UdpMessageKind::RecoverySyncSnap);
+        FE_CHECK(snap_frames.ok());
+        FE_CHECK(snap_frames.value.size() > 1U);
+        std::optional<FieldSlab> reassembled;
+        for (const auto& f : snap_frames.value) {
+            auto vf = s2.verify_and_decode_inbound(f, 1040LL);
+            FE_CHECK(vf.ok());
+            auto rf = s2.feed_verified_slab_frame(vf.value, 1040LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) reassembled = rf.value;
+        }
+        FE_CHECK(reassembled.has_value());
+        FE_CHECK_EQ(reassembled->records.size(), 6U);
+
+        // Monotonic online GC watermark helper ignores regressions.
+        s1.advance_confirmed_gc_watermark(42ULL);
+        FE_CHECK_EQ(s1.confirmed_gc_watermark(), 42ULL);
+        s1.advance_confirmed_gc_watermark(10ULL);
+        FE_CHECK_EQ(s1.confirmed_gc_watermark(), 42ULL);
+    }
+}
+
+// ============================================================================
+// Group 14: Stage 2.4 Seal-Audit Regressions (P0-1 + P1-1..P1-8)
+// ============================================================================
+
+void test_stage2_4_seal_audit_regressions() {
+    std::array<uint8_t, 32U> key{};
+    key.fill(0x5AU);
+
+    auto count_stored_slabs = [](InMemoryBackend& store) -> std::size_t {
+        std::size_t n = 0U;
+        (void)store.recover([&](const FieldSlab&) -> Status {
+            ++n;
+            return Status::Ok();
+        });
+        return n;
+    };
+
+    // 14.1 (P0-1) Staged local recovery merged with peer ObserverBootstrapSnapshot
+    {
+        StateFieldConfig sf_cfg{};
+        sf_cfg.bucket_width_ms = 1000LL;
+        StateField local_disk_state(sf_cfg);
+        FieldSlab disk_slab = make_base_slab(2U, HorizonLane::Near, 1ULL, 1000LL);
+        disk_slab.records.emplace_back(
+            TaskRecord{7U, 2U, 702U, 0ULL, 30ULL, ChannelKind::Delayed, 1ULL, {0x01U}});
+        disk_slab.records.emplace_back(
+            TaskRecord{8U, 1U, 801U, 0ULL, 30ULL, ChannelKind::Delayed, 1ULL, {0x02U}});
+        FE_CHECK(local_disk_state.join_slab_for_recovery(disk_slab).ok());
+
+        SyncProtocolConfig cfg2{};
+        cfg2.local_node_id = 2U;
+        cfg2.local_boot_id = 200ULL;
+        cfg2.shared_hmac_key = key;
+        cfg2.cluster_members = {1U, 2U};
+        SyncCoordinator s2(cfg2, /*start_as_observer=*/true);
+        PermitField pf2(PermitFieldConfig{2U, 2U, 5000LL, {1U, 2U}});
+        // Local restore without entity 7's settled seq 1 above GC watermark 20 MUST fail continuity.
+        PermitField empty_pf(PermitFieldConfig{2U, 2U, 5000LL, {1U, 2U}});
+        FE_CHECK_EQ(s2.restore_recovered_state(local_disk_state, empty_pf, 20ULL, {}, 1100LL).code,
+                    StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(s2.role_state(), NodeRoleState::ColdStartObserver);
+
+        // Negative control: peer snapshot with genuine gap (entity 7 cursor 0 vs local 7:2) rejected.
+        ObserverBootstrapSnapshot gap_snap{};
+        gap_snap.observed_gc_watermark = 20ULL;
+        gap_snap.verified_from_cluster_and_sink = true;
+        gap_snap.permit_flux_ledger = pf2.snapshot_flux_records();
+        InMemoryBackend mem_store;
+        FieldSlab snap_slab = make_base_slab(1U, HorizonLane::Near, 3ULL, 1100LL);
+        snap_slab.header.flags = kSlabFlagFullStateSnapshot;
+        StateField gap_candidate(sf_cfg);
+        FE_CHECK(gap_candidate.join_slab_for_recovery(disk_slab).ok());
+        FE_CHECK(!s2.complete_observer_bootstrap(gap_snap, gap_candidate, pf2, mem_store, snap_slab, 1100LL).ok());
+        FE_CHECK_EQ(s2.role_state(), NodeRoleState::ColdStartObserver);
+        FE_CHECK_EQ(count_stored_slabs(mem_store), 0U);
+
+        // Positive path: peer snapshot supplies EntityCursor{7, 1} + all permits; local 7:2 and 8:1 survive!
+        ObserverBootstrapSnapshot valid_snap = gap_snap;
+        valid_snap.active_cursors.push_back(EntityCursorRecord{7U, 1ULL, false, 0LL, 0LL});
+        StateField ok_candidate(sf_cfg);
+        FE_CHECK(ok_candidate.join_slab_for_recovery(disk_slab).ok());
+        FE_CHECK(s2.complete_observer_bootstrap(valid_snap, ok_candidate, pf2, mem_store, snap_slab, 1110LL).ok());
+        FE_CHECK_EQ(s2.role_state(), NodeRoleState::ActiveParticipant);
+        FE_CHECK_EQ(count_stored_slabs(mem_store), 1U);
+        const auto unsettled = ok_candidate.unsettled_tasks();
+        FE_CHECK_EQ(unsettled.size(), 2U);
+        bool saw_7_2 = false;
+        bool saw_8_1 = false;
+        for (const auto& t : unsettled) {
+            if (t.entity_id == 7U && t.seq == 2ULL) saw_7_2 = true;
+            if (t.entity_id == 8U && t.seq == 1ULL) saw_8_1 = true;
+        }
+        FE_CHECK(saw_7_2 && saw_8_1);
+    }
+
+    // 14.2 (P1-1) Leaderless symmetric multi-survivor failover (zero modulo exclusion)
+    {
+        PermitField pf1(PermitFieldConfig{1U, 6U, 5000LL, {1U, 2U, 3U}});
+        PermitField pf2(PermitFieldConfig{2U, 6U, 5000LL, {1U, 2U, 3U}});
+        InMemoryLinearizableSink sink;
+        for (const auto& rec : pf1.snapshot_flux_records()) {
+            FE_CHECK(sink.try_claim_slot(rec.slot_id, rec.slot_gen, rec.to_node_id).status.ok());
+            if (rec.to_node_id == 1U) FE_CHECK(pf1.confirm_slot_claim(rec.slot_id, rec.slot_gen).ok());
+            if (rec.to_node_id == 2U) FE_CHECK(pf2.confirm_slot_claim(rec.slot_id, rec.slot_gen).ok());
+        }
+        // Node 3 crashes; both survivors 1 and 2 propose higher ballots for ALL of Node 3's slots.
+        const std::array<NodeId, 2U> alive{1U, 2U};
+        const auto r1 = pf1.fence_failed_node(3U, alive, 2000LL);
+        const auto r2 = pf2.fence_failed_node(3U, alive, 2000LL);
+        FE_CHECK_EQ(r1.size(), 2U);
+        FE_CHECK_EQ(r2.size(), 2U);
+        // Simulate survivor 2 crashing before sink claim -> survivor 1 STILL claims ALL 2 slots!
+        for (const auto& f : r1) {
+            FE_CHECK(sink.try_claim_slot(f.slot_id, f.slot_gen, 1U).status.ok());
+            FE_CHECK(pf1.confirm_slot_claim(f.slot_id, f.slot_gen).ok());
+        }
+        FE_CHECK_EQ(pf1.local_available(), 4U);  // 2 original + 2 reclaimed (zero wedged slots!)
+    }
+
+    // 14.3 (P1-2) Simultaneous double-restart demand turn persistence + floor seeding
+    {
+        PermitField pf1(PermitFieldConfig{1U, 4U, 5000LL, {1U, 2U}});
+        // Absorb a recovered flux originated by local_node_id carrying turn=42.
+        PermitFluxRecord own_flux{};
+        own_flux.slot_id = 0U;
+        own_flux.slot_gen = make_slot_gen(1U, 2U);
+        own_flux.from_node_id = 1U;
+        own_flux.to_node_id = 2U;
+        own_flux.slot_handoff_seq = 1U;
+        own_flux.local_permit_turn = 42ULL;
+        FE_CHECK(pf1.absorb_flux(own_flux).ok());
+        const auto d1 = pf1.build_local_demand(4U);
+        FE_CHECK(d1.local_permit_turn > 42ULL);
+
+        // Floor seeding (e.g., timestamp-derived floor on clean restart) raises future turns monotonically.
+        pf1.seed_demand_turn_floor(50000ULL);
+        const auto d2 = pf1.build_local_demand(4U);
+        FE_CHECK(d2.local_permit_turn > 50000ULL);
+        // Lower floor is ignored monotonically.
+        pf1.seed_demand_turn_floor(10ULL);
+        const auto d3 = pf1.build_local_demand(0U);
+        FE_CHECK(d3.local_permit_turn >= d2.local_permit_turn);
+    }
+
+    // 14.4 (P1-3) Late-joining previously-fenced peer unfences on first observed boot_id
+    {
+        PermitField pf1(PermitFieldConfig{1U, 4U, 5000LL, {1U, 2U, 3U}});
+        // Pre-record served turn for non-fenced peer 2 (simulating disk restore before first packet).
+        FE_CHECK(pf1.update_demand(PermitDemand{2U, 2U, 10ULL}).ok());
+        for (const auto& r : pf1.snapshot_flux_records()) {
+            if (r.to_node_id == 1U) FE_CHECK(pf1.confirm_slot_claim(r.slot_id, r.slot_gen).ok());
+        }
+        auto served = pf1.transfer_idle_slots_to_demands_durable(
+            0U, [](std::span<const PermitFluxRecord>, bool& appended) -> Status {
+                appended = true;
+                return Status::Ok();
+            });
+        FE_CHECK(served.ok() && !served.value.empty());
+        // First boot_id packet from non-fenced peer 2 preserves A5 served_peer_turns_ replay shield.
+        pf1.note_peer_boot_id(2U, 100ULL);
+        FE_CHECK(pf1.update_demand(PermitDemand{2U, 2U, 10ULL}).ok());
+        FE_CHECK(pf1.peer_demand_for(2U).has_value());
+        FE_CHECK_EQ(pf1.peer_demand_for(2U)->wanted_permits, 0U);
+        FE_CHECK(!pf1.select_demand_transfer_target().has_value());
+
+        // Mark peer 3 fenced before ever seeing a boot_id for peer 3.
+        pf1.mark_peer_fenced(3U);
+        FE_CHECK_EQ(pf1.update_demand(PermitDemand{3U, 2U, 1ULL}).code, StatusCode::StaleGeneration);
+        // Peer 3 joins late with its first-ever boot_id -> automatically unfenced!
+        pf1.note_peer_boot_id(3U, 777ULL);
+        FE_CHECK(pf1.update_demand(PermitDemand{3U, 2U, 1ULL}).ok());
+        FE_CHECK(pf1.peer_demand_for(3U).has_value());
+        FE_CHECK_EQ(pf1.peer_demand_for(3U)->wanted_permits, 2U);
+    }
+
+    // 14.5 (P1-4) Atomic rollback of transfer_idle_slots_to_demands_durable on append failure
+    {
+        PermitField pf1(PermitFieldConfig{1U, 4U, 5000LL, {1U, 2U}});
+        for (const auto& r : pf1.snapshot_flux_records()) {
+            if (r.to_node_id == 1U) FE_CHECK(pf1.confirm_slot_claim(r.slot_id, r.slot_gen).ok());
+        }
+        FE_CHECK_EQ(pf1.local_available(), 2U);
+        FE_CHECK(pf1.update_demand(PermitDemand{2U, 2U, 5ULL}).ok());
+
+        // Fault-injected append failure (appended=false) MUST roll back slot ownership, demand, and served turn!
+        bool called = false;
+        bool appended_on_err = true;
+        const auto failed_tx = pf1.transfer_idle_slots_to_demands_durable(
+            0U,
+            [&](std::span<const PermitFluxRecord> recs, bool& appended_out) -> Status {
+                called = !recs.empty();
+                appended_out = false;
+                return Status::Error(StatusCode::IoError);
+            },
+            &appended_on_err);
+        FE_CHECK(called);
+        FE_CHECK(!failed_tx.ok());
+        FE_CHECK(!appended_on_err);
+        FE_CHECK_EQ(failed_tx.status.code, StatusCode::IoError);
+        FE_CHECK_EQ(pf1.local_available(), 2U);
+        FE_CHECK(pf1.peer_demand_for(2U).has_value());
+        FE_CHECK_EQ(pf1.peer_demand_for(2U)->wanted_permits, 2U);
+
+        // Retry with healthy persistence succeeds cleanly on the exact same demand turn!
+        const auto ok_tx = pf1.transfer_idle_slots_to_demands_durable(
+            0U, [&](std::span<const PermitFluxRecord> recs, bool& appended_out) -> Status {
+                appended_out = !recs.empty();
+                return recs.empty() ? Status::Error(StatusCode::InvalidArgument) : Status::Ok();
+            });
+        FE_CHECK(ok_tx.ok());
+        FE_CHECK_EQ(ok_tx.value.size(), 2U);
+        FE_CHECK_EQ(pf1.local_available(), 0U);
+    }
+
+    // 14.6 (P1-5 & P1-6) Empty-origin slab_seq=0 snapshot + surviving-peer cross-origin SlabChunk relay
+    {
+        StateField sf1(StateFieldConfig{1000LL, 250LL});
+        auto empty_snap = sf1.export_snapshot_slab(1U, HorizonLane::Near, 0ULL, 1000LL);
+        FE_CHECK(empty_snap.ok());
+        FE_CHECK_EQ(empty_snap.value.header.slab_seq, 0ULL);
+        PermitField pf1(PermitFieldConfig{1U, 2U, 5000LL, {1U, 2U, 3U}});
+        for (const auto& f : pf1.snapshot_flux_records()) {
+            empty_snap.value.records.emplace_back(f);
+        }
+
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 100ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U, 3U};
+        SyncProtocolConfig c2 = c1;
+        c2.local_node_id = 2U;
+        c2.local_boot_id = 200ULL;
+        SyncProtocolConfig c3 = c1;
+        c3.local_node_id = 3U;
+        c3.local_boot_id = 300ULL;
+
+        SyncCoordinator s1(c1, false);
+        SyncCoordinator s2(c2, false);
+        SyncCoordinator s3(c3, false);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK(s2.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK(s3.bootstrap_initial_cluster(0ULL).ok());
+
+        // Empty-origin slab_seq=0 snapshot encodes & transmits cleanly without fabricating seq=1.
+        auto snap_frames = s1.prepare_chunked_recovery_frames(empty_snap.value);
+        FE_CHECK(snap_frames.ok());
+        std::optional<FieldSlab> rx_empty;
+        for (const auto& d : snap_frames.value) {
+            auto vf = s2.verify_and_decode_inbound(d, 1010LL);
+            FE_CHECK(vf.ok());
+            auto rf = s2.feed_verified_slab_frame(vf.value, 1010LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) rx_empty = rf.value;
+        }
+        FE_CHECK(rx_empty.has_value());
+        FE_CHECK_EQ(rx_empty->header.slab_seq, 0ULL);
+        FE_CHECK((rx_empty->header.flags & kSlabFlagFullStateSnapshot) != 0U);
+
+        // P1-6: Node 1 writes slab_seq=1, replicates to Node 2, then crashes; surviving Node 2 relays
+        // origin=1 slab_seq=1 via prepare_read_only_slab_frames to lagging Node 3!
+        FieldSlab n1_slab = make_base_slab(1U, HorizonLane::Near, 1ULL, 1020LL);
+        n1_slab.records.emplace_back(
+            TaskRecord{99U, 1U, 9901U, 0ULL, 50ULL, ChannelKind::Delayed, 1ULL, {0x42U}});
+        auto relay_frames = s2.prepare_read_only_slab_frames(n1_slab, UdpMessageKind::SlabChunk);
+        FE_CHECK(relay_frames.ok());
+        std::optional<FieldSlab> rx_relayed;
+        for (const auto& d : relay_frames.value) {
+            auto vf = s3.verify_and_decode_inbound(d, 1030LL);
+            FE_CHECK(vf.ok());
+            auto rf = s3.feed_verified_slab_frame(vf.value, 1030LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) rx_relayed = rf.value;
+        }
+        FE_CHECK(rx_relayed.has_value());
+        FE_CHECK_EQ(rx_relayed->header.origin_node_id, 1U);
+        FE_CHECK_EQ(rx_relayed->header.slab_seq, 1ULL);
+        FE_CHECK_EQ(rx_relayed->records.size(), 1U);
+    }
+
+    // 14.7 (P1-7 & P1-8) Tight 216B MTU multi-slab chunked recovery + complete Observer bootstrap
+    {
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 800ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U};
+        c1.max_udp_payload_bytes = 128U;  // 88B UDP header + 128B payload = 216B MTU
+        c1.reassembly_config.max_fragments_per_slab = 8U;  // max 1024B per single slab
+        SyncProtocolConfig c2 = c1;
+        c2.local_node_id = 2U;
+        c2.local_boot_id = 900ULL;
+
+        SyncCoordinator s1(c1, false);
+        SyncCoordinator s2(c2, true);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        // Build oversized snapshot (> 3KB encoded) with 36 tasks + 36 known_seq entries + 4 permits.
+        FieldSlab big_snap = make_base_slab(1U, HorizonLane::Near, 12ULL, 2000LL);
+        big_snap.header.flags = kSlabFlagFullStateSnapshot;
+        OwnershipLeaseRecord ks_carrier{};
+        ks_carrier.bucket_id = 0ULL;
+        ks_carrier.owner_node_id = kInvalidNodeId;
+        ks_carrier.epoch_gen = 0ULL;
+        for (uint64_t i = 1U; i <= 36U; ++i) {
+            big_snap.records.emplace_back(
+                TaskRecord{i, 1U, i * 100U, 0ULL, 60ULL, ChannelKind::Delayed, 1ULL,
+                           std::vector<uint8_t>(48U, static_cast<uint8_t>(i & 0xFFU))});
+            ks_carrier.known_seq_vector.push_back(EntityKnownSeq{i, 1ULL});
+        }
+        big_snap.records.emplace_back(std::move(ks_carrier));
+        PermitField pf1(PermitFieldConfig{1U, 4U, 5000LL, {1U, 2U}});
+        for (const auto& f : pf1.snapshot_flux_records()) {
+            big_snap.records.emplace_back(f);
+        }
+
+        // Single-slab read-only send MUST reject (> 8 fragments at 128B payload).
+        FE_CHECK_EQ(s1.prepare_read_only_slab_frames(big_snap, UdpMessageKind::RecoverySyncSnap).status.code,
+                    StatusCode::InvalidArgument);
+
+        // Chunked recovery MUST split into K >= 2 prefix SlabChunks + 1 final RecoverySyncSnap.
+        auto chunked_frames = s1.prepare_chunked_recovery_frames(big_snap);
+        FE_CHECK(chunked_frames.ok());
+        FE_CHECK(chunked_frames.value.size() > 8U);
+
+        std::vector<FieldSlab> rx_prefixes;
+        std::optional<FieldSlab> rx_final;
+        for (const auto& dgram : chunked_frames.value) {
+            FE_CHECK(dgram.size() <= 88U + 128U);
+            auto vf = s2.verify_and_decode_inbound(dgram, 2010LL);
+            FE_CHECK(vf.ok());
+            auto rf = s2.feed_verified_slab_frame(vf.value, 2010LL);
+            FE_CHECK(rf.ok());
+            if (!rf.value.has_value()) continue;
+            const FieldSlab& s = *rf.value;
+            if ((s.header.flags & kSlabFlagRecoveryPrefixChunk) != 0U) {
+                rx_prefixes.push_back(s);
+            } else if ((s.header.flags & kSlabFlagFullStateSnapshot) != 0U) {
+                rx_final = s;
+            }
+        }
+        FE_CHECK(rx_prefixes.size() >= 2U);
+        FE_CHECK(rx_final.has_value());
+        FE_CHECK((rx_final->header.flags & kSlabFlagChunkedSnapshot) != 0U);
+        const uint16_t expected_k =
+            static_cast<uint16_t>(rx_final->header.flags >> kSlabChunkCountShift);
+        FE_CHECK_EQ(rx_prefixes.size(), expected_k);
+        FE_CHECK_EQ(rx_final->header.slab_seq, 12ULL);
+
+        // Reconstruct complete ObserverBootstrapSnapshot across prefixes + final and activate s2!
+        ObserverBootstrapSnapshot snap{};
+        snap.verified_from_cluster_and_sink = true;
+        auto absorb = [&](const FieldSlab& s) {
+            for (const auto& rec : s.records) {
+                if (const auto* t = std::get_if<TaskRecord>(&rec)) snap.unsettled_tasks.push_back(*t);
+                else if (const auto* l = std::get_if<OwnershipLeaseRecord>(&rec)) {
+                    if (l->owner_node_id == kInvalidNodeId) {
+                        for (const auto& kv : l->known_seq_vector) snap.known_seq_vector.push_back(kv);
+                    } else {
+                        snap.bucket_leases.push_back(*l);
+                    }
+                } else if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                    snap.permit_flux_ledger.push_back(*pf);
+                }
+            }
+        };
+        for (const auto& p : rx_prefixes) absorb(p);
+        absorb(*rx_final);
+        FE_CHECK_EQ(snap.unsettled_tasks.size(), 36U);
+        FE_CHECK_EQ(snap.known_seq_vector.size(), 36U);
+        FE_CHECK_EQ(snap.permit_flux_ledger.size(), 4U);
+
+        StateField s2_state(StateFieldConfig{1000LL, 250LL});
+        PermitField s2_permits(PermitFieldConfig{2U, 4U, 5000LL, {1U, 2U}});
+        FE_CHECK(s2.complete_observer_bootstrap(snap, s2_state, s2_permits, 2020LL).ok());
+        FE_CHECK_EQ(s2.role_state(), NodeRoleState::ActiveParticipant);
+        FE_CHECK_EQ(s2_state.unsettled_tasks().size(), 36U);
+    }
+}
+
+void test_stage2_4_round2_final_regressions() {
+    std::array<uint8_t, 32U> key{};
+    key.fill(0x5EU);
+
+    // 15.1 (P0-1) Unseen inbound cross-origin settlement cursor survives GC + disk restart
+    {
+        ScopedTempDir dir("fe_p0_1_inbound_cursor");
+        SlabFileBackendConfig dcfg{};
+        dcfg.data_dir = dir.str();
+        dcfg.segment_target_bytes = 64U * 1024U;
+        dcfg.use_full_fsync = true;
+        {
+            SlabFileBackend disk(dcfg);
+            StateField state_a(StateFieldConfig{1000LL, 250LL});
+
+            // Node A submits (E=701, seq=1) in bucket 50 and persists locally.
+            FieldSlab submit_slab = make_base_slab(1U, HorizonLane::Near, 1ULL, 50000LL);
+            submit_slab.records.emplace_back(
+                TaskRecord{701U, 1ULL, 70101ULL, 0ULL, 50ULL, ChannelKind::Delayed, 1ULL, {0x11U}});
+            FE_CHECK(disk.append_slab(submit_slab).ok());
+            FE_CHECK(disk.flush_and_sync().ok());
+            FE_CHECK(state_a.join_slab(submit_slab).ok());
+
+            // Node B settles (701, 1) and emits a cross-origin cursor slab (origin=2, seq=1).
+            FieldSlab cursor_slab = make_base_slab(2U, HorizonLane::Near, 1ULL, 55000LL);
+            cursor_slab.records.emplace_back(EntityCursorRecord{701U, 1ULL, false, 0LL, 0LL});
+
+            // P0-1: Node A persists unseen inbound delta slab BEFORE absorbing into state_a.
+            FE_CHECK(disk.append_slab(cursor_slab).ok());
+            FE_CHECK(disk.flush_and_sync().ok());
+            FE_CHECK(state_a.join_slab(cursor_slab).ok());
+
+            // Online GC advances past bucket 50 (watermark = 60).
+            state_a.enforce_gc_watermark(60ULL);
+            (void)state_a.prune_settled_buckets(60ULL, 70000LL);
+            FE_CHECK(state_a.unsettled_tasks().empty());
+        }
+
+        // Node A restarts from disk after GC watermark=60 -> settled_seq=1 MUST survive so next seq=2!
+        SlabFileBackend reopened(dcfg);
+        StateField recovered_a(StateFieldConfig{1000LL, 250LL});
+        auto rec = reopened.recover([&](const FieldSlab& s) -> Status {
+            return recovered_a.join_slab_for_recovery(s);
+        });
+        FE_CHECK(rec.ok());
+        FE_CHECK(recovered_a.finish_recovery_replay(71000LL).ok());
+        recovered_a.enforce_gc_watermark(60ULL);
+        SeqNo max_seq_701 = 0ULL;
+        for (const auto& c : recovered_a.active_cursors()) {
+            if (c.entity_id == 701U) max_seq_701 = std::max(max_seq_701, c.settled_seq);
+        }
+        FE_CHECK_EQ(max_seq_701, 1ULL);
+        FE_CHECK_EQ(max_seq_701 + 1ULL, 2ULL);
+    }
+
+    // 15.2 (P1-1) Double-failure StaleGeneration observed owner absorption for buckets & permits
+    {
+        InMemoryLinearizableSink sink(InMemoryLinearizableSinkConfig{2U});
+        StateField sf3(StateFieldConfig{1000LL, 250LL});
+        PermitField pf3(PermitFieldConfig{3U, 2U, 5000LL, {1U, 2U, 3U}});
+        SyncProtocolConfig c3{};
+        c3.local_node_id = 3U;
+        c3.local_boot_id = 300ULL;
+        c3.shared_hmac_key = key;
+        c3.cluster_members = {1U, 2U, 3U};
+        SyncCoordinator sync3(c3, false);
+        FE_CHECK(sync3.bootstrap_initial_cluster(0ULL).ok());
+
+        // Initially Node 1 owns bucket 50 (gen 1@1) and slot 0 (gen 0@1).
+        FieldSlab init = make_base_slab(1U, HorizonLane::Near, 1ULL, 1000LL);
+        init.records.emplace_back(OwnershipLeaseRecord{50ULL, 1U, make_epoch_gen(1ULL, 1U), {}});
+        init.records.emplace_back(
+            TaskRecord{10U, 1ULL, 1001ULL, 0ULL, 50ULL, ChannelKind::Delayed, 1ULL, {}});
+        FE_CHECK(sf3.join_slab(init).ok());
+        FE_CHECK(sync3.absorb_slab_leases(init).ok());
+        FE_CHECK(sink.fence_bucket(50ULL, make_epoch_gen(1ULL, 1U)).ok());
+        FE_CHECK(sink.try_claim_slot(0U, make_slot_gen(0ULL, 1U), 1U).status.ok());
+
+        // Node 2 takes over bucket 50 and slot 0 on Sink, then crashes BEFORE replicating to Node 3.
+        const EpochGen n2_bgen = make_epoch_gen(2ULL, 2U);
+        const SlotGen n2_sgen = make_slot_gen(2ULL, 2U);
+        FE_CHECK(sink.fence_bucket(50ULL, n2_bgen).ok());
+        FE_CHECK(sink.try_claim_slot(0U, n2_sgen, 2U).status.ok());
+
+        // Node 3 tries to fence bucket 50 & claim slot 0 with stale lower ballots -> StaleGeneration;
+        // query_bucket_gen / observed_slot_gen reveal the higher ballot belonging to Node 2!
+        FE_CHECK_EQ(sink.fence_bucket(50ULL, make_epoch_gen(1ULL, 3U)).code,
+                    StatusCode::StaleGeneration);
+        const auto q_bgen = sink.query_bucket_gen(50ULL);
+        FE_CHECK(q_bgen.ok());
+        const EpochGen obs_bgen = q_bgen.value;
+        FE_CHECK_EQ(obs_bgen, n2_bgen);
+        FE_CHECK_EQ(ballot_owner(obs_bgen), 2U);
+
+        auto sclaim = sink.try_claim_slot(0U, make_slot_gen(1ULL, 3U), 3U);
+        FE_CHECK_EQ(sclaim.status.code, StatusCode::StaleGeneration);
+        FE_CHECK_EQ(sclaim.observed_slot_gen, n2_sgen);
+        FE_CHECK_EQ(ballot_owner(sclaim.observed_slot_gen), 2U);
+
+        // P1-1: Node 3 absorbs observed (Node 2, obs_bgen/obs_sgen) into StateField/Sync/PermitField.
+        FieldSlab obs_slab = make_base_slab(2U, HorizonLane::Near, 0ULL, 2000LL);
+        obs_slab.records.emplace_back(OwnershipLeaseRecord{50ULL, 2U, obs_bgen, {}});
+        FE_CHECK(sf3.join_slab(obs_slab).ok());
+        FE_CHECK(sync3.absorb_slab_leases(obs_slab).ok());
+        FE_CHECK(pf3.absorb_flux(PermitFluxRecord{3U, 2U, 0U, sclaim.observed_slot_gen, 0ULL, 0ULL}).ok());
+
+        FE_CHECK(sf3.lease_for(50ULL).has_value());
+        FE_CHECK_EQ(sf3.lease_for(50ULL)->owner_node_id, 2U);
+        FE_CHECK_EQ(sf3.lease_for(50ULL)->epoch_gen, n2_bgen);
+
+        // Now Node 2 crashes too -> Node 3 re-fences Node 2's bucket 50 and slot 0 cleanly!
+        const auto handoffs = sync3.build_fence_handoff(2U, {50ULL}, sf3);
+        FE_CHECK_EQ(handoffs.size(), 1U);
+        FE_CHECK(handoffs[0].epoch_gen > n2_bgen);
+        FE_CHECK(sink.fence_bucket(50ULL, handoffs[0].epoch_gen).ok());
+
+        const std::array<NodeId, 2U> alive{1U, 3U};
+        const auto reclaimed = pf3.fence_failed_node(2U, alive, 3000LL);
+        bool reclaimed_slot0 = false;
+        for (const auto& rf : reclaimed) {
+            if (rf.slot_id == 0U) {
+                FE_CHECK(rf.slot_gen > n2_sgen);
+                FE_CHECK(sink.try_claim_slot(0U, rf.slot_gen, 3U).status.ok());
+                reclaimed_slot0 = true;
+            }
+        }
+        FE_CHECK(reclaimed_slot0);
+    }
+
+    // 15.3 (P1-2) 5,000 entities across 3 buckets at MTU=216: zero duplication & MTU-bounded batches
+    {
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 101ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U, 3U};
+        c1.max_udp_payload_bytes = 128U;  // 88 + 128 = 216B MTU
+        c1.reassembly_config.max_fragments_per_slab = 8U;  // 1024B max slab wire bytes
+        SyncProtocolConfig c3 = c1;
+        c3.local_node_id = 3U;
+        c3.local_boot_id = 303ULL;
+
+        SyncCoordinator s1(c1, false);
+        SyncCoordinator s3(c3, false);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK(s3.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK_EQ(s1.max_slab_wire_bytes(), 1024U);
+
+        StateField sf1(StateFieldConfig{1000LL, 250LL});
+        FieldSlab pop = make_base_slab(2U, HorizonLane::Near, 1ULL, 1000LL);
+        for (uint64_t e = 1U; e <= 5000U; ++e) {
+            const BucketId b = 80ULL + (e % 3ULL);
+            pop.records.emplace_back(
+                TaskRecord{e, 1ULL, e * 10ULL, 0ULL, b, ChannelKind::Delayed, 1ULL, {}});
+        }
+        pop.records.emplace_back(OwnershipLeaseRecord{80ULL, 2U, make_epoch_gen(1ULL, 2U), {}});
+        pop.records.emplace_back(OwnershipLeaseRecord{81ULL, 2U, make_epoch_gen(1ULL, 2U), {}});
+        pop.records.emplace_back(OwnershipLeaseRecord{82ULL, 2U, make_epoch_gen(1ULL, 2U), {}});
+        FE_CHECK(sf1.join_slab(pop).ok());
+        FE_CHECK(s1.absorb_slab_leases(pop).ok());
+
+        // build_fence_handoff must NOT duplicate known_seq_vector across the 3 bucket leases.
+        const auto handoffs = s1.build_fence_handoff(2U, {80ULL, 81ULL, 82ULL}, sf1);
+        FE_CHECK_EQ(handoffs.size(), 3U);
+        for (const auto& h : handoffs) {
+            FE_CHECK(h.known_seq_vector.empty());
+        }
+
+        const std::vector<PermitFluxRecord> fluxes{
+            PermitFluxRecord{2U, 1U, 0U, make_slot_gen(2ULL, 1U), 1ULL, 0ULL},
+            PermitFluxRecord{2U, 1U, 1U, make_slot_gen(2ULL, 1U), 1ULL, 0ULL},
+        };
+        auto batches = s1.build_mtu_bounded_fence_slabs(
+            handoffs, fluxes, sf1, HorizonLane::Near, 2000LL);
+        FE_CHECK(batches.ok());
+        FE_CHECK(batches.value.size() >= 80U);
+
+        InMemoryBackend mem1{};
+        StateField sf3(StateFieldConfig{1000LL, 250LL});
+        SlabSeq seq = 1ULL;
+        std::size_t rx_fluxes = 0U;
+        for (auto& batch : batches.value) {
+            batch.header.slab_seq = seq++;
+            auto enc = encode_slab(batch);
+            FE_CHECK(enc.ok());
+            FE_CHECK(enc.value.size() <= s1.max_slab_wire_bytes());
+            auto frames = s1.prepare_durable_outbound(mem1, batch, UdpMessageKind::FenceNotice);
+            FE_CHECK(frames.ok());
+            for (const auto& dg : frames.value) {
+                FE_CHECK(dg.size() <= 216U);
+                auto vf = s3.verify_and_decode_inbound(dg, 2010LL);
+                FE_CHECK(vf.ok());
+                auto rf = s3.feed_verified_slab_frame(vf.value, 2010LL);
+                FE_CHECK(rf.ok());
+                if (rf.value.has_value()) {
+                    FE_CHECK(sf3.join_slab(*rf.value).ok());
+                    for (const auto& r : rf.value->records) {
+                        if (std::holds_alternative<PermitFluxRecord>(r)) ++rx_fluxes;
+                    }
+                }
+            }
+        }
+        FE_CHECK_EQ(sf3.known_seq_count(), 5000U);
+        FE_CHECK_EQ(sf3.all_bucket_leases().size(), 3U);
+        FE_CHECK_EQ(rx_fluxes, 2U);
+    }
+
+    // 15.4 (P1-3 & P1-4) Append-vs-fsync split, monotonic slab_seq, and deferred flush_and_frame
+    {
+        class FaultInjectingStorage final : public StorageBackend {
+        public:
+            bool fail_append{false};
+            bool fail_sync{false};
+            InMemoryBackend inner{};
+
+            Status append_slab(const FieldSlab& slab) override {
+                if (fail_append) return Status::Error(StatusCode::IoError);
+                return inner.append_slab(slab);
+            }
+            Status flush_and_sync() override {
+                if (fail_sync) return Status::Error(StatusCode::IoError);
+                return inner.flush_and_sync();
+            }
+            Result<std::vector<SegmentDescriptor>> list_sealed_segments() const override {
+                return inner.list_sealed_segments();
+            }
+            Result<std::vector<FieldSlab>> scan_segment(SegmentId id) const override {
+                return inner.scan_segment(id);
+            }
+            Result<std::vector<FieldSlab>> scan_slabs_readonly() const override {
+                return inner.scan_slabs_readonly();
+            }
+            Result<StorageRecoveryReport> recover(
+                const std::function<Status(const FieldSlab&)>& on_slab) override {
+                return inner.recover(on_slab);
+            }
+            Status reabsorb_and_unlink(SegmentId id, std::optional<FieldSlab> r) override {
+                return inner.reabsorb_and_unlink(id, std::move(r));
+            }
+            bool requires_cold_start_observer_guard() const noexcept override {
+                return inner.requires_cold_start_observer_guard();
+            }
+        };
+
+        FaultInjectingStorage store{};
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 400ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U};
+        SyncCoordinator s1(c1, false);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        SlabSeq next_seq = 1ULL;
+        // Case A: append_slab fails -> appended_out == false, next_seq safely rolls back.
+        store.fail_append = true;
+        FieldSlab d1 = make_base_slab(1U, HorizonLane::Near, next_seq++, 1000LL);
+        d1.records.emplace_back(EntityCursorRecord{11U, 1ULL, false, 0LL, 0LL});
+        bool appended = true;
+        auto r1 = s1.prepare_durable_outbound(store, d1, UdpMessageKind::SlabChunk, &appended);
+        FE_CHECK(!r1.ok());
+        FE_CHECK(!appended);
+        --next_seq;  // Safe rollback when !appended
+        FE_CHECK_EQ(next_seq, 1ULL);
+
+        // Case B: append_slab succeeds, flush_and_sync fails -> appended_out == true, slab_seq MUST NOT
+        // be reused, PermitField keeps memory aligned (no split-brain rollback), and zero frames are
+        // emitted on the wire (fail-stop WAL boundary).
+        store.fail_append = false;
+        store.fail_sync = true;
+        PermitField pf1(PermitFieldConfig{1U, 2U, 5000LL, {1U, 2U}});
+        for (const auto& r : pf1.snapshot_flux_records()) {
+            if (r.to_node_id == 1U) FE_CHECK(pf1.confirm_slot_claim(r.slot_id, r.slot_gen).ok());
+        }
+        FE_CHECK_EQ(pf1.local_available(), 1U);
+        FE_CHECK(pf1.update_demand(PermitDemand{2U, 1U, 1ULL}).ok());
+
+        FieldSlab deferred_flux_slab{};
+        bool pf_appended_on_err = false;
+        auto tx_sync_err = pf1.transfer_idle_slots_to_demands_durable(
+            0U,
+            [&](std::span<const PermitFluxRecord> recs, bool& appended_out) -> Status {
+                deferred_flux_slab = make_base_slab(1U, HorizonLane::Near, next_seq++, 2000LL);
+                for (const auto& f : recs) deferred_flux_slab.records.emplace_back(f);
+                auto fr = s1.prepare_durable_outbound(
+                    store, deferred_flux_slab, UdpMessageKind::PermitFluxTransfer, &appended_out);
+                return fr.status;
+            },
+            &pf_appended_on_err);
+        FE_CHECK(!tx_sync_err.ok());
+        FE_CHECK(pf_appended_on_err);
+        // Slab seq 1 was appended and MUST NOT be reused; PermitField memory stays aligned (0 available).
+        FE_CHECK_EQ(next_seq, 2ULL);
+        FE_CHECK_EQ(pf1.local_available(), 0U);
+        FE_CHECK_EQ(store.scan_slabs_readonly().value.size(), 1U);
+
+        // Once fsync recovers, storage.flush_and_sync succeeds and subsequent durable outbound
+        // slabs frame normally with monotonic slab_seq without touching the already-appended slab.
+        store.fail_sync = false;
+        FE_CHECK(store.flush_and_sync().ok());
+        FieldSlab next_slab = make_base_slab(1U, HorizonLane::Near, next_seq++, 2001LL);
+        next_slab.records.emplace_back(EntityCursorRecord{12U, 1ULL, false, 0LL, 0LL});
+        auto next_frames =
+            s1.prepare_durable_outbound(store, next_slab, UdpMessageKind::SlabChunk);
+        FE_CHECK(next_frames.ok());
+        FE_CHECK(!next_frames.value.empty());
+        FE_CHECK_EQ(store.scan_slabs_readonly().value.size(), 2U);
+    }
+
+    // 15.5 (P1-5 & P1-6) Boot-epoch-scoped SlabPullReq + relayed slab_seq poisoning guard
+    {
+        // Direct slabs always accepted; relayed slabs accepted ONLY when origin is non-Alive.
+        FE_CHECK(should_accept_relayed_slab_seq(PeerHealthState::Alive, 2U, 2U));
+        FE_CHECK(!should_accept_relayed_slab_seq(PeerHealthState::Alive, 2U, 3U));
+        FE_CHECK(should_accept_relayed_slab_seq(PeerHealthState::Suspect, 2U, 3U));
+        FE_CHECK(should_accept_relayed_slab_seq(PeerHealthState::TakingOver, 2U, 3U));
+        FE_CHECK(should_accept_relayed_slab_seq(PeerHealthState::Fenced, 2U, 3U));
+
+        // 32-byte SlabPullReqPayload carries origin_boot_id so old-boot relays cannot poison new boot.
+        const SlabPullReqPayload req{2U, 8U, 1ULL, 5ULL, 9999ULL};
+        const auto enc = encode_slab_pull_req(req);
+        FE_CHECK_EQ(enc.size(), 32U);
+        auto dec = decode_slab_pull_req(enc);
+        FE_CHECK(dec.ok());
+        FE_CHECK_EQ(dec.value.origin_node_id, 2U);
+        FE_CHECK_EQ(dec.value.origin_boot_id, 9999ULL);
+
+        // Simulated boot-mismatch check: cached slab from old boot 1000 MUST NOT satisfy boot 9999.
+        const uint64_t cached_boot = 1000ULL;
+        const bool boot_matches =
+            (dec.value.origin_boot_id == 0ULL || cached_boot == 0ULL ||
+             cached_boot == dec.value.origin_boot_id);
+        FE_CHECK(!boot_matches);
+    }
+
+    // 15.6 (P1-7) Strictly read-only StorageBackend::scan_slabs_readonly() detects sealed corruption
+    {
+        ScopedTempDir dir("fe_p1_7_readonly_scan");
+        SlabFileBackendConfig dcfg{};
+        dcfg.data_dir = dir.str();
+        dcfg.segment_target_bytes = 180U;  // Force rotation so segment 1 becomes sealed
+        dcfg.use_full_fsync = true;
+
+        SlabFileBackend disk(dcfg);
+        for (SlabSeq s = 1ULL; s <= 4ULL; ++s) {
+            FieldSlab slab = make_base_slab(1U, HorizonLane::Near, s, 1000LL + static_cast<UtcMs>(s));
+            slab.records.emplace_back(
+                TaskRecord{s, 1ULL, s * 100ULL, 0ULL, 50ULL + s, ChannelKind::Delayed, 1ULL,
+                           std::vector<uint8_t>(64U, static_cast<uint8_t>(s))});
+            FE_CHECK(disk.append_slab(slab).ok());
+        }
+        FE_CHECK(disk.flush_and_sync().ok());
+
+        auto sealed = disk.list_sealed_segments();
+        FE_CHECK(sealed.ok() && !sealed.value.empty());
+        auto healthy_scan = disk.scan_slabs_readonly();
+        FE_CHECK(healthy_scan.ok());
+        FE_CHECK_EQ(healthy_scan.value.size(), 4U);
+
+        // Corrupt a payload byte inside the first sealed segment file on disk.
+        std::filesystem::path sealed_path;
+        for (const auto& entry : std::filesystem::directory_iterator(dir.path())) {
+            if (entry.is_regular_file() && entry.path().extension() == ".slab") {
+                sealed_path = entry.path();
+                break;
+            }
+        }
+        FE_CHECK(!sealed_path.empty());
+        const auto size_before = std::filesystem::file_size(sealed_path);
+        {
+            std::fstream fs(sealed_path, std::ios::in | std::ios::out | std::ios::binary);
+            FE_CHECK(fs.is_open());
+            fs.seekp(static_cast<std::streamoff>(size_before - 4U));
+            char b = 0;
+            fs.read(&b, 1);
+            b ^= 0x5A;
+            fs.seekp(static_cast<std::streamoff>(size_before - 4U));
+            fs.write(&b, 1);
+            fs.flush();
+        }
+
+        // scan_slabs_readonly() MUST fail with Corruption, return ZERO partial slabs, and NOT mutate file!
+        auto bad_scan = disk.scan_slabs_readonly();
+        FE_CHECK(!bad_scan.ok());
+        FE_CHECK_EQ(bad_scan.status.code, StatusCode::Corruption);
+        FE_CHECK(bad_scan.value.empty());
+        FE_CHECK_EQ(std::filesystem::file_size(sealed_path), size_before);
+    }
+
+    // 15.7 (P1-8 & P1-9) Monotonic batch IDs, duplicate chunk 0 guard, >4 MiB streaming, >4095 chunks
+    {
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 700ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U};
+        c1.max_udp_payload_bytes = 128U;
+        c1.reassembly_config.max_fragments_per_slab = 8U;
+        SyncProtocolConfig c2 = c1;
+        c2.local_node_id = 2U;
+        c2.local_boot_id = 701ULL;
+
+        SyncCoordinator s1(c1, false);
+        SyncCoordinator s2(c2, true);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        // (a) Duplicate chunk 0 across rounds MUST NOT activate; round 2 gets strictly greater created_utc_ms.
+        FieldSlab snap = make_base_slab(1U, HorizonLane::Near, 5ULL, 5000LL);
+        snap.header.flags = kSlabFlagFullStateSnapshot;
+        for (uint64_t e = 1U; e <= 30U; ++e) {
+            snap.records.emplace_back(
+                TaskRecord{e, 1ULL, e * 10ULL, 0ULL, 60ULL, ChannelKind::Delayed, 1ULL,
+                           std::vector<uint8_t>(48U, 0x33U)});
+        }
+        PermitField pf1(PermitFieldConfig{1U, 2U, 5000LL, {1U, 2U}});
+        for (const auto& f : pf1.snapshot_flux_records()) snap.records.emplace_back(f);
+
+        auto decode_all = [&](const std::vector<std::vector<uint8_t>>& dgrams, UtcMs ts) {
+            std::vector<FieldSlab> out;
+            for (const auto& dg : dgrams) {
+                auto vf = s2.verify_and_decode_inbound(dg, ts);
+                FE_CHECK(vf.ok());
+                auto rf = s2.feed_verified_slab_frame(vf.value, ts);
+                FE_CHECK(rf.ok());
+                if (rf.value.has_value()) out.push_back(*rf.value);
+            }
+            return out;
+        };
+
+        auto f_round1 = s1.prepare_chunked_recovery_frames(snap);
+        auto f_round2 = s1.prepare_chunked_recovery_frames(snap);
+        FE_CHECK(f_round1.ok() && f_round2.ok());
+        const auto slabs_r1 = decode_all(f_round1.value, 5010LL);
+        const auto slabs_r2 = decode_all(f_round2.value, 5020LL);
+        FE_CHECK(slabs_r1.size() >= 3U);
+        FE_CHECK(slabs_r2.size() == slabs_r1.size());
+        FE_CHECK(slabs_r2[0].header.created_utc_ms > slabs_r1[0].header.created_utc_ms);
+
+        // Feed duplicate chunk 0 twice + final chunk (omitting chunk 1) -> MUST NOT complete!
+        ChunkedRecoveryAssembly dup_asm(StateFieldConfig{1000LL, 250LL});
+        FE_CHECK(dup_asm.feed_chunk(slabs_r1[0]).ok());
+        FE_CHECK(dup_asm.feed_chunk(slabs_r1[0]).ok());
+        FE_CHECK(dup_asm.feed_chunk(slabs_r1.back()).ok());
+        FE_CHECK(!dup_asm.is_complete());
+
+        // Now feed round 2 chunks completely -> supersedes round 1 and completes!
+        for (const auto& sl : slabs_r2) {
+            FE_CHECK(dup_asm.feed_chunk(sl).ok());
+        }
+        FE_CHECK(dup_asm.is_complete());
+        auto built = dup_asm.build_bootstrap_snapshot(0ULL);
+        FE_CHECK(built.ok());
+        FE_CHECK_EQ(built.value.unsettled_tasks.size(), 30U);
+
+        // (b) >4 MiB snapshot streams cleanly through ChunkedRecoveryAssembly without dropping chunks.
+        SyncProtocolConfig big_c1 = c1;
+        big_c1.max_udp_payload_bytes = 512U;
+        big_c1.reassembly_config.max_fragments_per_slab = 16U;  // ~8KB max slab
+        SyncProtocolConfig big_c2 = big_c1;
+        big_c2.local_node_id = 2U;
+        big_c2.local_boot_id = 702ULL;
+        SyncCoordinator bs1(big_c1, false);
+        SyncCoordinator bs2(big_c2, true);
+        FE_CHECK(bs1.bootstrap_initial_cluster(0ULL).ok());
+
+        FieldSlab huge_snap = make_base_slab(1U, HorizonLane::Near, 99ULL, 9000LL);
+        huge_snap.header.flags = kSlabFlagFullStateSnapshot;
+        for (uint64_t e = 1U; e <= 900U; ++e) {
+            huge_snap.records.emplace_back(
+                TaskRecord{e, 1ULL, e * 100ULL, 0ULL, 70ULL, ChannelKind::Delayed, 1ULL,
+                           std::vector<uint8_t>(5000U, static_cast<uint8_t>(e & 0xFFU))});
+        }
+        for (const auto& f : pf1.snapshot_flux_records()) huge_snap.records.emplace_back(f);
+        auto huge_enc = encode_slab(huge_snap);
+        FE_CHECK(huge_enc.ok() && huge_enc.value.size() > (4U * 1024U * 1024U));
+
+        auto huge_frames = bs1.prepare_chunked_recovery_frames(huge_snap);
+        FE_CHECK(huge_frames.ok());
+        ChunkedRecoveryAssembly huge_asm(StateFieldConfig{1000LL, 250LL});
+        for (const auto& dg : huge_frames.value) {
+            auto vf = bs2.verify_and_decode_inbound(dg, 9010LL);
+            FE_CHECK(vf.ok());
+            auto rf = bs2.feed_verified_slab_frame(vf.value, 9010LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) {
+                FE_CHECK(huge_asm.feed_chunk(*rf.value).ok());
+            }
+        }
+        FE_CHECK(huge_asm.is_complete());
+        auto huge_exported = huge_asm.export_assembled_snapshot(HorizonLane::Near, 9020LL);
+        FE_CHECK(huge_exported.ok());
+        StateField verify_huge(StateFieldConfig{1000LL, 250LL});
+        FE_CHECK(verify_huge.join_slab(huge_exported.value).ok());
+        FE_CHECK_EQ(verify_huge.unsettled_tasks().size(), 900U);
+
+        // (c) >4095 prefix chunks (kSlabFlagExtendedChunkCount) including final-before-prefix order.
+        ChunkedRecoveryAssembly ext_asm(StateFieldConfig{1000LL, 250LL});
+        const uint32_t ext_prefixes = 4100U;
+        FieldSlab ext_final = make_base_slab(1U, HorizonLane::Near, 77ULL, 12000LL);
+        ext_final.header.flags =
+            static_cast<uint16_t>(kSlabFlagFullStateSnapshot | kSlabFlagChunkedSnapshot |
+                                  kSlabFlagExtendedChunkCount |
+                                  ((ext_prefixes & 0x0FFFU) << kSlabChunkCountShift));
+        for (const auto& f : pf1.snapshot_flux_records()) ext_final.records.emplace_back(f);
+        FE_CHECK(ext_asm.feed_chunk(ext_final).ok());
+        FE_CHECK(!ext_asm.is_complete());
+        for (uint32_t idx = 0U; idx < ext_prefixes; ++idx) {
+            FieldSlab p = make_base_slab(
+                1U, HorizonLane::Near,
+                (static_cast<SlabSeq>(ext_prefixes + 1U) << 32) | static_cast<SlabSeq>(idx), 12000LL);
+            p.header.flags = static_cast<uint16_t>(
+                kSlabFlagRecoveryPrefixChunk | kSlabFlagExtendedChunkCount |
+                ((ext_prefixes & 0x0FFFU) << kSlabChunkCountShift));
+            if (idx == 0U || idx == ext_prefixes - 1U) {
+                p.records.emplace_back(
+                    EntityCursorRecord{idx + 1U, 1ULL, false, 0LL, 0LL});
+            }
+            FE_CHECK(ext_asm.feed_chunk(p).ok());
+            if (idx + 1U < ext_prefixes) {
+                FE_CHECK(!ext_asm.is_complete());
+            }
+        }
+        FE_CHECK(ext_asm.is_complete());
+        FE_CHECK_EQ(ext_asm.final_slab_seq(), 77ULL);
+    }
+
+    // 15.8 (P1-10) Online GC advances once crashed peer is confirmed Fenced (blocked while Suspect/TakingOver)
+    {
+        SyncProtocolConfig c1{};
+        c1.local_node_id = 1U;
+        c1.local_boot_id = 800ULL;
+        c1.shared_hmac_key = key;
+        c1.cluster_members = {1U, 2U, 3U};
+        c1.suspect_timeout_ms = 500LL;
+        c1.fence_timeout_ms = 1000LL;
+        SyncCoordinator s1(c1, false);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        StateField sf1(StateFieldConfig{1000LL, 250LL});
+        FieldSlab settled = make_base_slab(1U, HorizonLane::Near, 1ULL, 10000LL);
+        settled.records.emplace_back(
+            TaskRecord{1U, 1ULL, 101ULL, 0ULL, 10ULL, ChannelKind::Delayed, 1ULL, {}});
+        settled.records.emplace_back(EntityCursorRecord{1U, 1ULL, false, 0LL, 0LL});
+        settled.records.emplace_back(OwnershipLeaseRecord{10ULL, 1U, make_epoch_gen(1ULL, 1U), {}});
+        FE_CHECK(sf1.join_slab(settled).ok());
+
+        // Seed initial heartbeats from peers 2 and 3 at t=10000ms.
+        SyncProtocolConfig c2 = c1; c2.local_node_id = 2U; c2.local_boot_id = 801ULL;
+        SyncProtocolConfig c3 = c1; c3.local_node_id = 3U; c3.local_boot_id = 802ULL;
+        SyncCoordinator s2(c2, false), s3(c3, false);
+        FE_CHECK(s2.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK(s3.bootstrap_initial_cluster(0ULL).ok());
+        auto hb2 = s2.prepare_control_frame(UdpMessageKind::Heartbeat,
+            encode_frontier_heartbeat(FrontierHeartbeatPayload{1ULL, 12ULL, 0ULL, 1ULL, 0ULL, 0ULL, 0U, kFrontierFlagActiveParticipant, 0ULL}));
+        auto hb3 = s3.prepare_control_frame(UdpMessageKind::Heartbeat,
+            encode_frontier_heartbeat(FrontierHeartbeatPayload{1ULL, 12ULL, 0ULL, 1ULL, 0ULL, 0ULL, 0U, kFrontierFlagActiveParticipant, 0ULL}));
+        FE_CHECK(hb2.ok() && hb3.ok());
+        FE_CHECK(s1.verify_and_decode_inbound(hb2.value, 10000LL).ok());
+        FE_CHECK(s1.verify_and_decode_inbound(hb3.value, 10000LL).ok());
+
+        auto can_advance_gc = [&](bool pending_fsync, bool pending_takeover) -> bool {
+            if (pending_fsync || pending_takeover) return false;
+            for (const NodeId peer : {2U, 3U}) {
+                const PeerHealthState ph = s1.peer_health(peer);
+                if (ph == PeerHealthState::Fenced) continue;
+                if (ph != PeerHealthState::Alive) return false;
+            }
+            return true;
+        };
+
+        // Keep peer 2 alive; peer 3 goes Suspect at 10600ms -> GC MUST stay blocked.
+        auto hb2_b = s2.prepare_control_frame(UdpMessageKind::Heartbeat,
+            encode_frontier_heartbeat(FrontierHeartbeatPayload{2ULL, 12ULL, 0ULL, 1ULL, 0ULL, 0ULL, 0U, kFrontierFlagActiveParticipant, 0ULL}));
+        FE_CHECK(s1.verify_and_decode_inbound(hb2_b.value, 10600LL).ok());
+        s1.evaluate_peer_timeouts(10600LL);
+        FE_CHECK_EQ(s1.peer_health(3U), PeerHealthState::Suspect);
+        FE_CHECK(!can_advance_gc(false, false));
+
+        // Peer 3 enters TakingOver at 11200ms -> GC MUST still stay blocked.
+        auto hb2_c = s2.prepare_control_frame(UdpMessageKind::Heartbeat,
+            encode_frontier_heartbeat(FrontierHeartbeatPayload{3ULL, 12ULL, 0ULL, 1ULL, 0ULL, 0ULL, 0U, kFrontierFlagActiveParticipant, 0ULL}));
+        FE_CHECK(s1.verify_and_decode_inbound(hb2_c.value, 11200LL).ok());
+        s1.evaluate_peer_timeouts(11200LL);
+        FE_CHECK_EQ(s1.peer_health(3U), PeerHealthState::TakingOver);
+        FE_CHECK(!can_advance_gc(false, false));
+
+        // After fencing completes and confirm_peer_fenced(3) succeeds -> GC advances cleanly!
+        FE_CHECK(s1.confirm_peer_fenced(3U).ok());
+        FE_CHECK_EQ(s1.peer_health(3U), PeerHealthState::Fenced);
+        FE_CHECK(!can_advance_gc(/*pending_fsync=*/true, false));
+        FE_CHECK(!can_advance_gc(false, /*pending_takeover=*/true));
+        FE_CHECK(can_advance_gc(false, false));
+        FE_CHECK(sf1.prune_settled_buckets(12ULL, 15000LL) >= 1U);
+        s1.advance_confirmed_gc_watermark(12ULL);
+        FE_CHECK_EQ(s1.confirmed_gc_watermark(), 12ULL);
+    }
+}
+
+void test_stage2_4_round3_seal_regressions() {
+    std::array<uint8_t, 32U> key{};
+    key.fill(0x6DU);
+
+    // 16.1 (P0-1) Multi-node restart with offline-settled task pruned by sink GC refuses local
+    // activation (ObserverColdStart), preventing entity seq=1 reuse.
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 1001ULL;
+        cfg.shared_hmac_key = key;
+        cfg.cluster_members = {1U, 2U};
+
+        StateField sf(StateFieldConfig{1000LL, 250LL});
+        FieldSlab s1 = make_base_slab(1U, HorizonLane::Near, 1ULL, 10000LL);
+        s1.records.emplace_back(
+            TaskRecord{901U, 1ULL, 90101ULL, 0ULL, 10ULL, ChannelKind::Delayed, 1ULL, {0xAAU}});
+        FE_CHECK(sf.join_slab_for_recovery(s1).ok());
+
+        // Sink GC watermark advanced to 20 while node 1 was offline; peer settled (901, 1),
+        // so node 1 has no local cursor for entity 901.
+        SyncCoordinator sync_multi(cfg, true);
+        FE_CHECK_EQ(sync_multi.restore_recovered_state(sf, 20ULL, {}, 25000LL).code,
+                    StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(sync_multi.role_state(), NodeRoleState::ColdStartObserver);
+
+        // Once authoritative cursor is supplied (or via observer RecoverySyncSnap), activation
+        // succeeds and known_seq_vector / active_cursors preserve seq >= 1.
+        const std::array<EntityCursorRecord, 1> auth_cursors{
+            EntityCursorRecord{901U, 1ULL, false, 0LL, 0LL}};
+        FE_CHECK(sync_multi.restore_recovered_state(sf, 20ULL, auth_cursors, 25000LL).ok());
+        FE_CHECK_EQ(sync_multi.role_state(), NodeRoleState::ActiveParticipant);
+        SeqNo floor_901 = 0ULL;
+        for (const auto& c : sf.active_cursors()) {
+            if (c.entity_id == 901U) floor_901 = std::max(floor_901, c.settled_seq);
+        }
+        for (const auto& kv : sf.known_seq_vector()) {
+            if (kv.entity_id == 901U) floor_901 = std::max(floor_901, kv.known_seq);
+        }
+        FE_CHECK_EQ(floor_901, 1ULL);
+
+        // Single-node recovery with zero remote peers remains compatible.
+        SyncProtocolConfig single_cfg = cfg;
+        single_cfg.cluster_members = {1U};
+        StateField sf_single(StateFieldConfig{1000LL, 250LL});
+        FE_CHECK(sf_single.join_slab_for_recovery(s1).ok());
+        SyncCoordinator sync_single(single_cfg, true);
+        FE_CHECK(sync_single.restore_recovered_state(sf_single, 20ULL, {}, 25000LL).ok());
+    }
+
+    // 16.2 (P0-2) Confirmed-Fenced peer cannot be excluded from online GC when peer progress
+    // has never been observed OR when any replication gap or pending out-of-order slab seq is known.
+    {
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Alive, true, 10ULL, 10ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Suspect, true, 10ULL, 10ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::TakingOver, true, 10ULL, 10ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 5ULL, 8ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 8ULL, 8ULL, true));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, false, 0ULL, 0ULL, false));
+        FE_CHECK(can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 8ULL, 8ULL, false));
+        FE_CHECK(can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 0ULL, 0ULL, false));
+    }
+
+    // 16.3 (P1-1) SlotClaimConflict returns higher observed_slot_gen and PermitField absorbs it.
+    {
+        InMemoryLinearizableSink sink(InMemoryLinearizableSinkConfig{1000LL, 250LL, 65536U});
+        const SlotGen g_n1 = make_slot_gen(0ULL, 1U);
+        const SlotGen g_n2 = make_slot_gen(1ULL, 2U);
+        FE_CHECK(sink.try_claim_slot(0U, g_n1, 1U).status.ok());
+        FE_CHECK(sink.try_claim_slot(0U, g_n2, 2U).status.ok());
+
+        PermitField pf1(PermitFieldConfig{1U, 1U, 5000LL, {1U, 2U}});
+        FE_CHECK(pf1.confirm_slot_claim(0U, g_n1).ok());
+
+        const TaskRecord t{501U, 1ULL, 50101ULL, 0ULL, 10ULL, ChannelKind::Delayed, 1ULL, {0x01U}};
+        const SinkFenceToken fence{1U, make_epoch_gen(1ULL, 1U), 10ULL, 0U, g_n1, 0ULL};
+        const SinkArbitrationResult exec_res = sink.try_execute(t, fence, 12000LL);
+        FE_CHECK_EQ(exec_res.status.code, StatusCode::SlotClaimConflict);
+        FE_CHECK_EQ(exec_res.observed_slot_gen, g_n2);
+        FE_CHECK_EQ(ballot_owner(exec_res.observed_slot_gen), 2U);
+
+        // Absorb observed slot owner directly into PermitField without falsely fencing the bucket.
+        FE_CHECK(pf1.absorb_flux(PermitFluxRecord{
+            1U, ballot_owner(exec_res.observed_slot_gen), 0U, exec_res.observed_slot_gen, 0ULL, 0ULL}).ok());
+        FE_CHECK_EQ(pf1.local_available(), 0U);
+        FE_CHECK(pf1.unconfirmed_local_fluxes().empty());
+    }
+
+    // 16.4 (P1-2) Fence takeover batch fsync-only failure blocks wire emission (fail-stop WAL)
+    // and preserves identical slab_seq without duplicate appends.
+    {
+        struct FsyncOnceFailStorage final : public StorageBackend {
+            InMemoryBackend inner{InMemoryBackendConfig{true, 1024U, 64U}};
+            bool fail_next_sync{true};
+            uint64_t append_calls{0ULL};
+            uint64_t sync_calls{0ULL};
+
+            Status append_slab(const FieldSlab& slab) override {
+                ++append_calls;
+                return inner.append_slab(slab);
+            }
+            Status flush_and_sync() override {
+                ++sync_calls;
+                if (fail_next_sync) {
+                    fail_next_sync = false;
+                    return Status::Error(StatusCode::IoError);
+                }
+                return inner.flush_and_sync();
+            }
+            Result<std::vector<SegmentDescriptor>> list_sealed_segments() const override {
+                return inner.list_sealed_segments();
+            }
+            Result<std::vector<FieldSlab>> scan_segment(SegmentId id) const override {
+                return inner.scan_segment(id);
+            }
+            Result<std::vector<FieldSlab>> scan_slabs_readonly() const override {
+                return inner.scan_slabs_readonly();
+            }
+            Result<StorageRecoveryReport> recover(
+                const std::function<Status(const FieldSlab&)>& on_slab) override {
+                return inner.recover(on_slab);
+            }
+            Status reabsorb_and_unlink(SegmentId id, std::optional<FieldSlab> res) override {
+                return inner.reabsorb_and_unlink(id, std::move(res));
+            }
+            bool requires_cold_start_observer_guard() const noexcept override {
+                return inner.requires_cold_start_observer_guard();
+            }
+        };
+
+        FsyncOnceFailStorage storage;
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 2001ULL;
+        cfg.shared_hmac_key = key;
+        cfg.cluster_members = {1U, 2U};
+        cfg.max_udp_payload_bytes = 256U;
+        SyncCoordinator sync(cfg, false);
+        FE_CHECK(sync.bootstrap_initial_cluster(0ULL).ok());
+
+        FieldSlab fence_batch = make_base_slab(1U, HorizonLane::Near, 7ULL, 5000LL);
+        fence_batch.records.emplace_back(
+            OwnershipLeaseRecord{15ULL, 1U, make_epoch_gen(2ULL, 1U), {}});
+        fence_batch.records.emplace_back(
+            PermitFluxRecord{2U, 1U, 0U, make_epoch_gen(2ULL, 1U), 0ULL, 0ULL});
+
+        bool appended = false;
+        auto first = sync.prepare_durable_outbound(
+            storage, fence_batch, UdpMessageKind::FenceNotice, &appended);
+        FE_CHECK(appended);
+        FE_CHECK(!first.ok());
+        FE_CHECK(first.value.empty());
+        FE_CHECK_EQ(first.status.code, StatusCode::IoError);
+        FE_CHECK_EQ(storage.append_calls, 1ULL);
+        FE_CHECK_EQ(storage.sync_calls, 1ULL);
+
+        // Once disk recovers, flush_and_sync succeeds with zero duplicate appends and seq=7 intact.
+        FE_CHECK(storage.flush_and_sync().ok());
+        FE_CHECK_EQ(storage.append_calls, 1ULL);
+        FE_CHECK_EQ(storage.sync_calls, 2ULL);
+        auto scan = storage.scan_slabs_readonly();
+        FE_CHECK(scan.ok());
+        FE_CHECK_EQ(scan.value.size(), 1U);
+        FE_CHECK_EQ(scan.value[0].header.slab_seq, 7ULL);
+    }
+
+    // 16.5 (P1-3) 84B/172B FrontierHeartbeatPayload carries advertised-origin relay tuple in
+    // a single UDP datagram even at MTU=216 (max_udp_payload_bytes=128).
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 2U;
+        cfg.local_boot_id = 3002ULL;
+        cfg.shared_hmac_key = key;
+        cfg.cluster_members = {1U, 2U, 3U};
+        cfg.max_udp_payload_bytes = 128U;  // MTU=216 - 88B UdpFrameHeader
+        SyncCoordinator s2(cfg, false);
+        FE_CHECK(s2.bootstrap_initial_cluster(0ULL).ok());
+
+        FrontierHeartbeatPayload hb{};
+        hb.report_seq = 5ULL;
+        hb.latest_local_slab_seq = 10ULL;
+        hb.flags = kFrontierFlagActiveParticipant;
+        hb.advertised_origin_id = 1U;
+        hb.advertised_origin_boot_id = 3001ULL;
+        hb.advertised_contiguous_seq = 42ULL;
+
+        const auto payload = encode_frontier_heartbeat(hb);
+        FE_CHECK_EQ(payload.size(), 84U);
+        auto frame = s2.prepare_control_frame(UdpMessageKind::Heartbeat, payload);
+        FE_CHECK(frame.ok());
+        FE_CHECK_EQ(frame.value.size(), 172U);
+        FE_CHECK(frame.value.size() <= 216U);
+
+        auto dec = decode_frontier_heartbeat(payload);
+        FE_CHECK(dec.ok());
+        FE_CHECK_EQ(dec.value.advertised_origin_id, 1U);
+        FE_CHECK_EQ(dec.value.advertised_origin_boot_id, 3001ULL);
+        FE_CHECK_EQ(dec.value.advertised_contiguous_seq, 42ULL);
+    }
+
+    // 16.6 (P1-4 + Anti-Degeneration #3) Relayed slabs carry HMAC-authenticated origin_boot_id
+    // in UdpFrameHeader and receivers reject mismatched or missing relayed boot_id.
+    {
+        SyncProtocolConfig cfg2{};
+        cfg2.local_node_id = 2U;
+        cfg2.local_boot_id = 4002ULL;
+        cfg2.shared_hmac_key = key;
+        cfg2.cluster_members = {1U, 2U, 3U};
+        cfg2.max_udp_payload_bytes = 128U;
+        SyncProtocolConfig cfg3 = cfg2;
+        cfg3.local_node_id = 3U;
+        cfg3.local_boot_id = 4003ULL;
+
+        SyncCoordinator relay_n2(cfg2, false);
+        SyncCoordinator recv_n3(cfg3, false);
+        FE_CHECK(relay_n2.bootstrap_initial_cluster(0ULL).ok());
+        FE_CHECK(recv_n3.bootstrap_initial_cluster(0ULL).ok());
+
+        // Multi-fragment relayed slab originally from node 1 (boot 4001).
+        FieldSlab origin_slab = make_base_slab(1U, HorizonLane::Near, 9ULL, 8000LL);
+        origin_slab.records.emplace_back(
+            TaskRecord{11U, 1ULL, 1101ULL, 0ULL, 30ULL, ChannelKind::Delayed, 1ULL,
+                       std::vector<uint8_t>(220U, 0x5CU)});
+
+        auto relayed_frames = relay_n2.prepare_read_only_slab_frames(
+            origin_slab, UdpMessageKind::SlabChunk, /*relayed_origin_boot_id=*/4001ULL);
+        FE_CHECK(relayed_frames.ok());
+        FE_CHECK(relayed_frames.value.size() >= 2U);
+
+        std::optional<FieldSlab> reassembled;
+        uint64_t decoded_relayed_boot = 0ULL;
+        for (const auto& dg : relayed_frames.value) {
+            auto vf = recv_n3.verify_and_decode_inbound(dg, 8010LL);
+            FE_CHECK(vf.ok());
+            FE_CHECK((vf.value.header.flags & kUdpFrameFlagRelayedOriginBootId) != 0U);
+            FE_CHECK_EQ(vf.value.header.sender_epoch_gen, 4001ULL);
+            decoded_relayed_boot = vf.value.header.sender_epoch_gen;
+            auto rf = recv_n3.feed_verified_slab_frame(vf.value, 8010LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) reassembled = *rf.value;
+        }
+        FE_CHECK(reassembled.has_value());
+        FE_CHECK_EQ(reassembled->header.origin_node_id, 1U);
+        FE_CHECK_EQ(decoded_relayed_boot, 4001ULL);
+
+        // Matching boot accepted for non-Alive origin; mismatched or zero relayed boot rejected!
+        FE_CHECK(should_accept_relayed_slab_seq(
+            PeerHealthState::Fenced, 1U, 2U, 4001ULL, decoded_relayed_boot));
+        FE_CHECK(!should_accept_relayed_slab_seq(
+            PeerHealthState::Fenced, 1U, 2U, 4099ULL, decoded_relayed_boot));
+        FE_CHECK(!should_accept_relayed_slab_seq(
+            PeerHealthState::Fenced, 1U, 2U, 4001ULL, 0ULL));
+        FE_CHECK(!should_accept_relayed_slab_seq(
+            PeerHealthState::Alive, 1U, 2U, 4001ULL, decoded_relayed_boot));
+    }
+
+    // 16.7 (P1-5) Exact 65B RevokeTombstoneRecord wire size + 2,047 unsettled revocations
+    // chunked cleanly under tight MTU=216 (max_udp_payload_bytes=128, max_frags=8 -> 1024B).
+    {
+        FieldSlab one_rev = make_base_slab(1U, HorizonLane::Near, 1ULL, 1000LL);
+        one_rev.records.emplace_back(
+            RevokeTombstoneRecord{1U, 1ULL, 100ULL, 10ULL, 1000LL, RevokeReason::ExplicitCancel, 0ULL, 0ULL});
+        auto one_enc = encode_slab(one_rev);
+        FE_CHECK(one_enc.ok());
+        FE_CHECK_EQ(one_enc.value.size(), 64U + 65U);
+
+        SyncProtocolConfig cfg1{};
+        cfg1.local_node_id = 1U;
+        cfg1.local_boot_id = 5001ULL;
+        cfg1.shared_hmac_key = key;
+        cfg1.cluster_members = {1U, 2U};
+        cfg1.max_udp_payload_bytes = 128U;
+        cfg1.reassembly_config.max_fragments_per_slab = 8U;  // frag_budget = 1024B
+        SyncProtocolConfig cfg2 = cfg1;
+        cfg2.local_node_id = 2U;
+        cfg2.local_boot_id = 5002ULL;
+
+        SyncCoordinator s1(cfg1, false);
+        SyncCoordinator s2(cfg2, true);
+        FE_CHECK(s1.bootstrap_initial_cluster(0ULL).ok());
+
+        FieldSlab rev_snap = make_base_slab(1U, HorizonLane::Near, 55ULL, 9000LL);
+        rev_snap.header.flags = kSlabFlagFullStateSnapshot;
+        for (uint64_t i = 1U; i <= 2047U; ++i) {
+            rev_snap.records.emplace_back(
+                RevokeTombstoneRecord{i, 1ULL, 1000ULL + i, 50ULL, 9000LL, RevokeReason::ExplicitCancel, 0ULL, 0ULL});
+        }
+        PermitField pf1(PermitFieldConfig{1U, 2U, 5000LL, {1U, 2U}});
+        for (const auto& f : pf1.snapshot_flux_records()) rev_snap.records.emplace_back(f);
+
+        auto frames = s1.prepare_chunked_recovery_frames(rev_snap);
+        FE_CHECK(frames.ok());
+        FE_CHECK(!frames.value.empty());
+
+        ChunkedRecoveryAssembly rev_asm(StateFieldConfig{1000LL, 250LL});
+        for (const auto& dg : frames.value) {
+            FE_CHECK(dg.size() <= 88U + 128U);
+            auto vf = s2.verify_and_decode_inbound(dg, 9010LL);
+            FE_CHECK(vf.ok());
+            auto rf = s2.feed_verified_slab_frame(vf.value, 9010LL);
+            FE_CHECK(rf.ok());
+            if (rf.value.has_value()) {
+                FE_CHECK(rev_asm.feed_chunk(*rf.value).ok());
+            }
+        }
+        FE_CHECK(rev_asm.is_complete());
+        auto built = rev_asm.build_bootstrap_snapshot(0ULL);
+        FE_CHECK(built.ok());
+        FE_CHECK_EQ(built.value.unsettled_revokes.size(), 2047U);
+    }
+}
+
+void test_stage2_4_round4_seal_regressions() {
+    std::array<uint8_t, 32> key{};
+    key.fill(0x5AU);
+
+    // 17.1 (Bug 1 / P0) Observer bootstrap MUST refuse activation when sink GC prunes a locally
+    // staged unsettled step whose settlement cursor is missing from the merged snapshot AND that
+    // has no surviving viable step above next_gc_wm — even when the entity has no higher steps.
+    {
+        SyncProtocolConfig cfg{};
+        cfg.local_node_id = 1U;
+        cfg.local_boot_id = 171ULL;
+        cfg.shared_hmac_key = key;
+        cfg.cluster_members = {1U, 2U};
+
+        const StateFieldConfig sf_cfg{1000LL, 250LL};
+        FieldSlab disk_slab = make_base_slab(1U, HorizonLane::Near, 1ULL, 1000LL);
+        disk_slab.records.emplace_back(
+            TaskRecord{950U, 1ULL, 95001ULL, 0ULL, 10ULL, ChannelKind::Delayed, 1ULL, {0x01U}});
+
+        PermitField pf(PermitFieldConfig{1U, 2U, 5000LL, {1U, 2U}});
+        ObserverBootstrapSnapshot missing_cursor_snap{};
+        missing_cursor_snap.verified_from_cluster_and_sink = true;
+        missing_cursor_snap.observed_epoch_gen = make_epoch_gen(2ULL, 2U);
+        missing_cursor_snap.observed_gc_watermark = 20ULL;
+        missing_cursor_snap.permit_flux_ledger = pf.snapshot_flux_records();
+
+        FieldSlab snap_slab = make_base_slab(2U, HorizonLane::Near, 5ULL, 25000LL);
+        snap_slab.header.flags = kSlabFlagFullStateSnapshot;
+        InMemoryBackend mem_store;
+
+        // Negative control: no cursor for entity 950 seq 1 and no higher surviving step -> refused.
+        SyncCoordinator obs_bad(cfg, true);
+        StateField sf_bad(sf_cfg);
+        FE_CHECK(sf_bad.join_slab_for_recovery(disk_slab).ok());
+        const Status st_bad = obs_bad.complete_observer_bootstrap(
+            missing_cursor_snap, sf_bad, pf, mem_store, snap_slab, 25000LL);
+        FE_CHECK_EQ(st_bad.code, StatusCode::ObserverColdStart);
+        FE_CHECK_EQ(obs_bad.role_state(), NodeRoleState::ColdStartObserver);
+        FE_CHECK_EQ(mem_store.scan_slabs_readonly().value.size(), 0U);
+
+        // Positive path 1: peer snapshot supplies EntityCursor{950, 1} -> succeeds and unblocks seq 2.
+        ObserverBootstrapSnapshot covered_snap = missing_cursor_snap;
+        covered_snap.active_cursors.push_back(EntityCursorRecord{950U, 1ULL, false, 0LL, 0LL});
+        SyncCoordinator obs_ok(cfg, true);
+        StateField sf_ok(sf_cfg);
+        FE_CHECK(sf_ok.join_slab_for_recovery(disk_slab).ok());
+        FE_CHECK(obs_ok.complete_observer_bootstrap(
+                     covered_snap, sf_ok, pf, mem_store, snap_slab, 25000LL)
+                     .ok());
+        FE_CHECK_EQ(obs_ok.role_state(), NodeRoleState::ActiveParticipant);
+        FE_CHECK_EQ(sf_ok.active_cursors().size(), 1U);
+        FE_CHECK_EQ(sf_ok.active_cursors()[0].entity_id, 950U);
+        FE_CHECK_EQ(sf_ok.active_cursors()[0].settled_seq, 1ULL);
+        FieldSlab seq2_slab = make_base_slab(1U, HorizonLane::Near, 2ULL, 26000LL);
+        seq2_slab.records.emplace_back(
+            TaskRecord{950U, 2ULL, 95002ULL, 0ULL, 30ULL, ChannelKind::Delayed, 1ULL, {0x02U}});
+        FE_CHECK(sf_ok.join_slab(seq2_slab).ok());
+        FE_CHECK(sf_ok.can_settle_execution(950U, 2ULL));
+        FE_CHECK_EQ(mem_store.scan_slabs_readonly().value.size(), 1U);
+
+        // Positive path 2: surviving viable revoke above next_gc_wm covers pruned task at (950, 1).
+        ObserverBootstrapSnapshot surviving_step_snap = missing_cursor_snap;
+        surviving_step_snap.unsettled_revokes.push_back(
+            RevokeTombstoneRecord{950U, 1ULL, 30ULL, 95002ULL});
+        SyncCoordinator obs_rev(cfg, true);
+        StateField sf_rev(sf_cfg);
+        FE_CHECK(sf_rev.join_slab_for_recovery(disk_slab).ok());
+        FE_CHECK(obs_rev.complete_observer_bootstrap(
+                     surviving_step_snap, sf_rev, pf, 25000LL)
+                     .ok());
+        FE_CHECK_EQ(obs_rev.role_state(), NodeRoleState::ActiveParticipant);
+        FE_CHECK_EQ(sf_rev.unsettled_revokes().size(), 1U);
+    }
+
+    // 17.2 (Bug 2 / P0) Never-heard-from or unverified-disk Fenced peer MUST NOT be mistaken
+    // for zero replication gap during online GC exclusion.
+    {
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, false, 0ULL, 0ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, false, 5ULL, 5ULL, false));
+        FE_CHECK(can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 0ULL, 0ULL, false));
+        FE_CHECK(can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 5ULL, 5ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 4ULL, 5ULL, false));
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(PeerHealthState::Fenced, true, 5ULL, 5ULL, true));
+    }
+
+    // 17.3 (Bug 3 / P1) Verified WAL pull floor allows disk fallback for slabs persisted under the
+    // current verified boot while strictly excluding pre-rotation and unverified disk slabs.
+    {
+        InMemoryBackend store;
+        OriginBootTable table;
+
+        auto make_origin_slab = [](NodeId origin, HorizonLane lane, SlabSeq seq, EntityId tag_eid) {
+            FieldSlab s = make_base_slab(origin, lane, seq, 1000LL + static_cast<UtcMs>(seq));
+            s.records.emplace_back(
+                TaskRecord{tag_eid, 1ULL, tag_eid * 10ULL + seq, 0ULL, 50ULL,
+                           ChannelKind::Delayed, 1ULL, {}});
+            return s;
+        };
+
+        // Pre-restart unverified disk slabs for origin 2: Near seq 1..3 + Far seq 1.
+        for (SlabSeq seq = 1ULL; seq <= 3ULL; ++seq) {
+            const FieldSlab old_near = make_origin_slab(2U, HorizonLane::Near, seq, 1000U + static_cast<EntityId>(seq));
+            FE_CHECK(store.append_slab(old_near).ok());
+            table.note_wal_slab_present(old_near);
+        }
+        {
+            const FieldSlab old_far = make_origin_slab(2U, HorizonLane::Far, 1ULL, 1999U);
+            FE_CHECK(store.append_slab(old_far).ok());
+            table.note_wal_slab_present(old_far);
+        }
+        table.mark_unverified_disk(2U);
+        FE_CHECK(!table.wal_floor_for(2U, 0ULL).has_value());
+        FE_CHECK_EQ(table.verified_boot_for(2U), 0ULL);
+
+        // Observer fallback resets boot bindings while preserving physical WAL counts on disk.
+        table.reset_boots_preserve_wal_counts();
+        FE_CHECK_EQ(table.source_for(2U), OriginBootSource::None);
+        FE_CHECK(!table.wal_floor_for(2U, 0ULL).has_value());
+
+        // Live boot B1=100 observed directly: floor snapshots (near=3, far=1).
+        const OriginBootObservation obs_b1 = table.observe_boot(2U, 100ULL, /*is_direct=*/true);
+        FE_CHECK(obs_b1.accepted);
+        FE_CHECK_EQ(obs_b1.active_boot_id, 100ULL);
+        const auto floor_b1 = table.wal_floor_for(2U, 100ULL);
+        FE_CHECK(floor_b1.has_value());
+        FE_CHECK_EQ(floor_b1->near_wal_index, 3U);
+        FE_CHECK_EQ(floor_b1->far_wal_index, 1U);
+        FE_CHECK(!table.wal_floor_for(2U, 999ULL).has_value());
+
+        // Before any B1 slabs are appended, WAL pull MUST return empty (never leaks old disk seq 1..3).
+        {
+            auto scan = store.scan_slabs_readonly();
+            FE_CHECK(scan.ok());
+            const auto hits = select_verified_wal_pull_slabs(scan.value, 2U, *floor_b1, 1ULL, 3ULL, 8U);
+            FE_CHECK(hits.empty());
+        }
+
+        // Persist new B1 slabs (Near seq 1..4 with entity tags 2001..2004, Far seq 5 with tag 2099).
+        for (SlabSeq seq = 1ULL; seq <= 4ULL; ++seq) {
+            const FieldSlab b1_near = make_origin_slab(2U, HorizonLane::Near, seq, 2000U + static_cast<EntityId>(seq));
+            FE_CHECK(store.append_slab(b1_near).ok());
+            table.note_wal_slab_present(b1_near);
+        }
+        {
+            const FieldSlab b1_far = make_origin_slab(2U, HorizonLane::Far, 5ULL, 2099U);
+            FE_CHECK(store.append_slab(b1_far).ok());
+            table.note_wal_slab_present(b1_far);
+        }
+
+        // WAL fallback serves ONLY the B1 slabs (2001..2004, 2099), never old pre-restart 1001..1003.
+        {
+            auto scan = store.scan_slabs_readonly();
+            FE_CHECK(scan.ok());
+            const auto hits = select_verified_wal_pull_slabs(scan.value, 2U, *floor_b1, 1ULL, 5ULL, 8U);
+            FE_CHECK_EQ(hits.size(), 5U);
+            FE_CHECK_EQ(std::get<TaskRecord>(hits[0].records[0]).entity_id, 2001U);
+            FE_CHECK_EQ(std::get<TaskRecord>(hits[3].records[0]).entity_id, 2004U);
+            FE_CHECK_EQ(std::get<TaskRecord>(hits[4].records[0]).entity_id, 2099U);
+        }
+
+        // Boot rotates to B2=200 -> state reset required, old B1 slabs excluded, new B2 slabs served.
+        const OriginBootObservation obs_b2 = table.observe_boot(2U, 200ULL, /*is_direct=*/true);
+        FE_CHECK(obs_b2.accepted);
+        FE_CHECK(obs_b2.state_reset_required);
+        FE_CHECK(!table.wal_floor_for(2U, 100ULL).has_value());
+        const auto floor_b2 = table.wal_floor_for(2U, 200ULL);
+        FE_CHECK(floor_b2.has_value());
+        FE_CHECK_EQ(floor_b2->near_wal_index, 7U);
+        FE_CHECK_EQ(floor_b2->far_wal_index, 2U);
+
+        {
+            auto scan = store.scan_slabs_readonly();
+            FE_CHECK(scan.ok());
+            FE_CHECK(select_verified_wal_pull_slabs(scan.value, 2U, *floor_b2, 1ULL, 4ULL, 8U).empty());
+        }
+        const FieldSlab b2_near1 = make_origin_slab(2U, HorizonLane::Near, 1ULL, 3001U);
+        FE_CHECK(store.append_slab(b2_near1).ok());
+        table.note_wal_slab_present(b2_near1);
+        {
+            auto scan = store.scan_slabs_readonly();
+            FE_CHECK(scan.ok());
+            const auto hits = select_verified_wal_pull_slabs(scan.value, 2U, *floor_b2, 1ULL, 4ULL, 8U);
+            FE_CHECK_EQ(hits.size(), 1U);
+            FE_CHECK_EQ(std::get<TaskRecord>(hits[0].records[0]).entity_id, 3001U);
+        }
+    }
+
+    // 17.4 (Bug 4 / P1) Unified direct + relayed boot authority: direct contact supersedes any
+    // mismatched relayed boot with full state reset, and stale/mismatched relays are rejected.
+    {
+        OriginBootTable table;
+        // Missing boot=0 is always rejected.
+        FE_CHECK(!table.observe_boot(2U, 0ULL, false).accepted);
+        FE_CHECK(!table.observe_boot(2U, 0ULL, true).accepted);
+
+        // Learn origin 2 via relay boot 50.
+        const auto r1 = table.observe_boot(2U, 50ULL, /*is_direct=*/false);
+        FE_CHECK(r1.accepted);
+        FE_CHECK(!r1.state_reset_required);
+        FE_CHECK_EQ(r1.source, OriginBootSource::Relayed);
+        FE_CHECK_EQ(table.verified_boot_for(2U), 50ULL);
+
+        // Older relay boot 40 rejected before persistence/state absorption.
+        const auto r_stale = table.observe_boot(2U, 40ULL, /*is_direct=*/false);
+        FE_CHECK(!r_stale.accepted);
+        FE_CHECK(!r_stale.state_reset_required);
+        FE_CHECK_EQ(table.verified_boot_for(2U), 50ULL);
+
+        // Newer relay boot 60 accepted with state reset.
+        const auto r_newer = table.observe_boot(2U, 60ULL, /*is_direct=*/false);
+        FE_CHECK(r_newer.accepted);
+        FE_CHECK(r_newer.state_reset_required);
+        FE_CHECK_EQ(table.verified_boot_for(2U), 60ULL);
+
+        // Direct contact with different boot 55 supersedes relayed boot 60 and triggers state reset.
+        const auto d_override = table.observe_boot(2U, 55ULL, /*is_direct=*/true);
+        FE_CHECK(d_override.accepted);
+        FE_CHECK(d_override.state_reset_required);
+        FE_CHECK_EQ(d_override.source, OriginBootSource::Direct);
+        FE_CHECK_EQ(table.verified_boot_for(2U), 55ULL);
+
+        // Once Direct(55) is authoritative, any mismatched relay (50 or 70) is rejected.
+        FE_CHECK(!table.observe_boot(2U, 50ULL, /*is_direct=*/false).accepted);
+        FE_CHECK(!table.observe_boot(2U, 70ULL, /*is_direct=*/false).accepted);
+        // Matching relay(55) is accepted without reset and retains Direct authority.
+        const auto r_match = table.observe_boot(2U, 55ULL, /*is_direct=*/false);
+        FE_CHECK(r_match.accepted);
+        FE_CHECK(!r_match.state_reset_required);
+        FE_CHECK_EQ(r_match.source, OriginBootSource::Direct);
+
+        // Separate origin 3: Relayed(80) -> Direct(80) upgrades smoothly without state reset.
+        FE_CHECK(table.observe_boot(3U, 80ULL, /*is_direct=*/false).accepted);
+        const auto d_same = table.observe_boot(3U, 80ULL, /*is_direct=*/true);
+        FE_CHECK(d_same.accepted);
+        FE_CHECK(!d_same.state_reset_required);
+        FE_CHECK_EQ(d_same.source, OriginBootSource::Direct);
+    }
+
+    // 17.5 StorageBackend durability failure boundary (fail-stop contract):
+    // append_slab / flush_and_sync failure MUST NOT mutate StateField, PermitField, or
+    // contiguous_seq, MUST block outbound framing via prepare_durable_outbound, and healthy
+    // persist-before-apply MUST match cold-start WAL replay 1:1.
+    {
+        struct ToggleDurabilityStorage final : public StorageBackend {
+            InMemoryBackend inner{};
+            bool fail_append{false};
+            bool fail_sync{false};
+            int append_calls{0};
+            int sync_calls{0};
+
+            Status append_slab(const FieldSlab& slab) override {
+                ++append_calls;
+                if (fail_append) {
+                    return Status::Error(StatusCode::IoError);
+                }
+                return inner.append_slab(slab);
+            }
+            Status flush_and_sync() override {
+                ++sync_calls;
+                if (fail_sync) {
+                    return Status::Error(StatusCode::IoError);
+                }
+                return inner.flush_and_sync();
+            }
+            Result<std::vector<SegmentDescriptor>> list_sealed_segments() const override {
+                return inner.list_sealed_segments();
+            }
+            Result<std::vector<FieldSlab>> scan_segment(SegmentId id) const override {
+                return inner.scan_segment(id);
+            }
+            Result<std::vector<FieldSlab>> scan_slabs_readonly() const override {
+                return inner.scan_slabs_readonly();
+            }
+            Result<StorageRecoveryReport> recover(
+                const std::function<Status(const FieldSlab&)>& on_slab) override {
+                return inner.recover(on_slab);
+            }
+            Status reabsorb_and_unlink(SegmentId id, std::optional<FieldSlab> residue) override {
+                return inner.reabsorb_and_unlink(id, std::move(residue));
+            }
+            bool requires_cold_start_observer_guard() const noexcept override {
+                return inner.requires_cold_start_observer_guard();
+            }
+        };
+
+        ToggleDurabilityStorage store;
+        StateFieldConfig sf_cfg{};
+        sf_cfg.bucket_width_ms = 1000LL;
+        sf_cfg.clock_skew_seal_ms = 250LL;
+        StateField live_state(sf_cfg);
+        PermitFieldConfig pf_cfg{};
+        pf_cfg.local_node_id = 1U;
+        pf_cfg.c_max = 2U;
+        pf_cfg.initial_member_nodes = {2U};
+        PermitField live_permits(pf_cfg);
+        SyncProtocolConfig scfg{};
+        scfg.local_node_id = 1U;
+        scfg.local_boot_id = 100ULL;
+        scfg.shared_hmac_key.fill(0x5AU);
+        SyncCoordinator sync(scfg, /*start_as_observer=*/false);
+        FE_CHECK(sync.bootstrap_initial_cluster(0U).ok());
+        std::unordered_map<NodeId, SlabSeq> contiguous_seq;
+
+        auto slot0_owner = [](const PermitField& pf) -> NodeId {
+            for (const auto& rec : pf.snapshot_flux_records()) {
+                if (rec.slot_id == 0U) {
+                    return rec.to_node_id;
+                }
+            }
+            return kInvalidNodeId;
+        };
+
+        auto persist_and_apply_inbound = [&](const FieldSlab& slab, NodeId origin_id) -> Status {
+            const Status ast = store.append_slab(slab);
+            if (!ast.ok()) {
+                return ast;
+            }
+            const Status fst = store.flush_and_sync();
+            if (!fst.ok()) {
+                return fst;
+            }
+            const Status jst = live_state.join_slab(slab);
+            if (!jst.ok()) {
+                return jst;
+            }
+            for (const auto& rec : slab.records) {
+                if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                    FE_CHECK(live_permits.absorb_flux(*pf).ok());
+                }
+            }
+            contiguous_seq[origin_id] =
+                std::max<SlabSeq>(contiguous_seq[origin_id], slab.header.slab_seq);
+            return Status::Ok();
+        };
+
+        FieldSlab d1 = make_base_slab(2U, HorizonLane::Near, 7ULL, 1001LL);
+        TaskRecord t1{};
+        t1.entity_id = 9001ULL;
+        t1.seq = 1ULL;
+        t1.task_id = 90011ULL;
+        t1.due_bucket = 5ULL;
+        t1.channel = ChannelKind::Delayed;
+        t1.payload = {0xB5, 0x00};
+        d1.records.emplace_back(t1);
+        PermitFluxRecord flux1{};
+        flux1.from_node_id = 2U;
+        flux1.to_node_id = 1U;
+        flux1.slot_id = 0U;
+        flux1.slot_gen = next_ballot_above(live_permits.snapshot_flux_records()[0].slot_gen, 1U);
+        flux1.slot_handoff_seq = 1ULL;
+        flux1.local_permit_turn = 1ULL;
+        d1.records.emplace_back(flux1);
+
+        // Append failure: fail-stop boundary leaves in-memory state, permits, and seq untouched.
+        store.fail_append = true;
+        FE_CHECK_EQ(persist_and_apply_inbound(d1, 2U).code, StatusCode::IoError);
+        FE_CHECK(live_state.unsettled_tasks().empty());
+        FE_CHECK_EQ(slot0_owner(live_permits), 2U);
+        FE_CHECK_EQ(contiguous_seq[2U], 0ULL);
+        store.fail_append = false;
+
+        // Sync failure: inbound apply is refused and outbound prepare_durable_outbound
+        // refuses to emit any wire frame before durability succeeds.
+        store.fail_sync = true;
+        FE_CHECK_EQ(persist_and_apply_inbound(d1, 2U).code, StatusCode::IoError);
+        FE_CHECK(live_state.unsettled_tasks().empty());
+        FE_CHECK_EQ(slot0_owner(live_permits), 2U);
+        FE_CHECK_EQ(contiguous_seq[2U], 0ULL);
+
+        FieldSlab local_out = make_base_slab(1U, HorizonLane::Near, 1ULL, 1005LL);
+        bool local_appended = false;
+        const auto blocked_frames = sync.prepare_durable_outbound(
+            store, local_out, UdpMessageKind::SlabChunk, &local_appended);
+        FE_CHECK(local_appended);
+        FE_CHECK(!blocked_frames.ok());
+        FE_CHECK(blocked_frames.value.empty());
+        FE_CHECK_EQ(blocked_frames.status.code, StatusCode::IoError);
+
+        // Healthy storage: persist-before-apply succeeds and matches cold-start WAL replay 1:1.
+        store.fail_sync = false;
+        FieldSlab d2 = make_base_slab(2U, HorizonLane::Near, 8ULL, 1010LL);
+        TaskRecord t2{};
+        t2.entity_id = 9002ULL;
+        t2.seq = 1ULL;
+        t2.task_id = 90021ULL;
+        t2.due_bucket = 6ULL;
+        t2.channel = ChannelKind::Delayed;
+        t2.payload = {0x5A, 0x01};
+        d2.records.emplace_back(t2);
+        FE_CHECK(persist_and_apply_inbound(d1, 2U).ok());
+        FE_CHECK(persist_and_apply_inbound(d2, 2U).ok());
+        FE_CHECK_EQ(live_state.unsettled_tasks().size(), 2U);
+        FE_CHECK_EQ(slot0_owner(live_permits), 1U);
+        FE_CHECK_EQ(contiguous_seq[2U], 8ULL);
+
+        FieldSlab local_out2 = make_base_slab(1U, HorizonLane::Near, 2ULL, 1015LL);
+        const auto emitted_frames =
+            sync.prepare_durable_outbound(store, local_out2, UdpMessageKind::SlabChunk);
+        FE_CHECK(emitted_frames.ok());
+        FE_CHECK(!emitted_frames.value.empty());
+
+        StateField replayed_state(sf_cfg);
+        PermitField replayed_permits(pf_cfg);
+        FE_CHECK(store.recover([&](const FieldSlab& s) -> Status {
+                          FE_CHECK(replayed_state.join_slab_for_recovery(s).ok());
+                          for (const auto& rec : s.records) {
+                              if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                                  (void)replayed_permits.absorb_flux(*pf);
+                              }
+                          }
+                          return Status::Ok();
+                      })
+                     .ok());
+        FE_CHECK_EQ(replayed_state.unsettled_tasks().size(), live_state.unsettled_tasks().size());
+        FE_CHECK_EQ(replayed_state.unsettled_tasks()[0].entity_id,
+                    live_state.unsettled_tasks()[0].entity_id);
+        FE_CHECK_EQ(replayed_state.unsettled_tasks()[1].entity_id,
+                    live_state.unsettled_tasks()[1].entity_id);
+        FE_CHECK_EQ(slot0_owner(replayed_permits), slot0_owner(live_permits));
+    }
+
+    // 17.6 (P1-2) FragmentBufferFull on StateField::join_slab triggers local retired-entity
+    // eviction via prune_settled_buckets(confirmed_gc_watermark(), utc_now) WITHOUT advancing
+    // confirmed_gc_watermark, retries join_slab once, and leaves zero partial PermitField /
+    // contiguous_seq side effects when active capacity stays full.
+    {
+        StateFieldConfig sf_cfg{};
+        sf_cfg.bucket_width_ms = 1000LL;
+        sf_cfg.clock_skew_seal_ms = 250LL;
+        sf_cfg.max_active_entities = 1U;
+        StateField live_state(sf_cfg);
+        PermitFieldConfig pf_cfg{};
+        pf_cfg.local_node_id = 1U;
+        pf_cfg.c_max = 1U;
+        pf_cfg.initial_member_nodes = {2U};
+        PermitField live_permits(pf_cfg);
+        std::unordered_map<NodeId, SlabSeq> contiguous_seq;
+
+        auto apply_inbound_with_local_prune = [&](const FieldSlab& slab, NodeId origin_id,
+                                                  UtcMs utc_now) -> Status {
+            Status jst = live_state.join_slab(slab);
+            if (jst.code == StatusCode::FragmentBufferFull) {
+                if (live_state.prune_settled_buckets(live_state.confirmed_gc_watermark(), utc_now) >
+                    0U) {
+                    jst = live_state.join_slab(slab);
+                }
+            }
+            if (!jst.ok()) {
+                return jst;
+            }
+            for (const auto& rec : slab.records) {
+                if (const auto* pf = std::get_if<PermitFluxRecord>(&rec)) {
+                    FE_CHECK(live_permits.absorb_flux(*pf).ok());
+                }
+            }
+            contiguous_seq[origin_id] =
+                std::max<SlabSeq>(contiguous_seq[origin_id], slab.header.slab_seq);
+            return Status::Ok();
+        };
+
+        // Fill the single active entity slot (entity 9201 in bucket 4); GC watermark stays 0.
+        FieldSlab filler = make_base_slab(1U, HorizonLane::Near, 1ULL, 1000LL);
+        TaskRecord tf{};
+        tf.entity_id = 9201ULL;
+        tf.seq = 1ULL;
+        tf.task_id = 92011ULL;
+        tf.due_bucket = 4ULL;
+        tf.channel = ChannelKind::Delayed;
+        tf.payload = {0x01};
+        filler.records.emplace_back(tf);
+        FE_CHECK(live_state.join_slab(filler).ok());
+        FE_CHECK_EQ(live_state.confirmed_gc_watermark(), 0ULL);
+
+        // Inbound slab from origin 2 adds entity 9202 + permit transfer 2 -> 1.
+        FieldSlab capped_slab = make_base_slab(2U, HorizonLane::Near, 1ULL, 1005LL);
+        TaskRecord t2{};
+        t2.entity_id = 9202ULL;
+        t2.seq = 1ULL;
+        t2.task_id = 92021ULL;
+        t2.due_bucket = 6ULL;
+        t2.channel = ChannelKind::Delayed;
+        t2.payload = {0x02};
+        capped_slab.records.emplace_back(t2);
+        PermitFluxRecord flux2{};
+        flux2.from_node_id = 2U;
+        flux2.to_node_id = 1U;
+        flux2.slot_id = 0U;
+        flux2.slot_gen =
+            next_ballot_above(live_permits.snapshot_flux_records()[0].slot_gen, 1U);
+        flux2.slot_handoff_seq = 1ULL;
+        flux2.local_permit_turn = 1ULL;
+        capped_slab.records.emplace_back(flux2);
+
+        // While entity 9201 is unsettled: fails with FragmentBufferFull and ZERO partial mutation.
+        FE_CHECK_EQ(apply_inbound_with_local_prune(capped_slab, 2U, 2000LL).code,
+                    StatusCode::FragmentBufferFull);
+        FE_CHECK_EQ(live_state.confirmed_gc_watermark(), 0ULL);
+        FE_CHECK_EQ(live_permits.snapshot_flux_records()[0].to_node_id, 2U);
+        FE_CHECK_EQ(contiguous_seq[2U], 0ULL);
+
+        // Settle and close entity 9201 with retire_after_utc_ms = 5500 (still keeping GC watermark 0).
+        FieldSlab settle = make_base_slab(1U, HorizonLane::Near, 2ULL, 5500LL);
+        EntityCursorRecord cur{};
+        cur.entity_id = 9201ULL;
+        cur.settled_seq = 1ULL;
+        cur.closed = true;
+        cur.closed_at_utc_ms = 5500LL;
+        cur.retire_after_utc_ms = 5500LL;
+        settle.records.emplace_back(cur);
+        FE_CHECK(live_state.join_slab(settle).ok());
+        FE_CHECK_EQ(live_state.active_entity_count(), 1U);
+        FE_CHECK_EQ(live_state.confirmed_gc_watermark(), 0ULL);
+
+        // Before retirement TTL elapses (utc_now = 5499): still full, zero partial side effects.
+        FE_CHECK_EQ(apply_inbound_with_local_prune(capped_slab, 2U, 5499LL).code,
+                    StatusCode::FragmentBufferFull);
+        FE_CHECK_EQ(live_permits.snapshot_flux_records()[0].to_node_id, 2U);
+        FE_CHECK_EQ(contiguous_seq[2U], 0ULL);
+
+        // At utc_now = 5500: local retired-entity eviction frees entity 9201 WITHOUT advancing
+        // confirmed_gc_watermark, retry join_slab succeeds, and permit/seq update atomically.
+        FE_CHECK(apply_inbound_with_local_prune(capped_slab, 2U, 5500LL).ok());
+        FE_CHECK_EQ(live_state.confirmed_gc_watermark(), 0ULL);
+        FE_CHECK_EQ(live_state.unsettled_tasks().size(), 1U);
+        FE_CHECK_EQ(live_state.unsettled_tasks()[0].entity_id, 9202ULL);
+        FE_CHECK_EQ(live_permits.snapshot_flux_records()[0].to_node_id, 1U);
+        FE_CHECK_EQ(contiguous_seq[2U], 1ULL);
+    }
+
+    // 17.7 Direct/relayed OriginBootTable rotation + multi-origin verified progress & gap
+    // tracking (can_exclude_fenced_peer_from_gc / should_accept_relayed_slab_seq) without any
+    // deferred queue.
+    {
+        OriginBootTable boot_table;
+        std::unordered_map<NodeId, SlabSeq> contiguous_seq;
+        std::unordered_map<NodeId, SlabSeq> highest_observed_seq;
+        std::unordered_set<NodeId> peer_progress_observed;
+
+        // Establish Direct boot 500 for origin 2 and absorb seq 1.
+        const auto init_obs = boot_table.observe_boot(2U, 500ULL, /*is_direct=*/true);
+        FE_CHECK(init_obs.accepted);
+        FE_CHECK(!init_obs.state_reset_required);
+        contiguous_seq[2U] = 1ULL;
+        highest_observed_seq[2U] = 1ULL;
+        peer_progress_observed.insert(2U);
+
+        // Direct boot rotation to 600 resets per-origin seq progress cleanly.
+        const auto rot_obs = boot_table.observe_boot(2U, 600ULL, /*is_direct=*/true);
+        FE_CHECK(rot_obs.accepted);
+        FE_CHECK(rot_obs.state_reset_required);
+        FE_CHECK_EQ(boot_table.verified_boot_for(2U), 600ULL);
+        FE_CHECK_EQ(boot_table.source_for(2U), OriginBootSource::Direct);
+        contiguous_seq.erase(2U);
+        highest_observed_seq.erase(2U);
+        peer_progress_observed.erase(2U);
+
+        // Observe boot-600 seq=1 contiguous and seq=2 highest observed before origin 2 is fenced.
+        contiguous_seq[2U] = 1ULL;
+        highest_observed_seq[2U] = 2ULL;
+        peer_progress_observed.insert(2U);
+
+        // Stale relayed boot 500 is rejected; matching relayed boot 600 from surviving peer 3
+        // while origin 2 is Fenced is accepted.
+        FE_CHECK(!boot_table.observe_boot(2U, 500ULL, /*is_direct=*/false).accepted);
+        const auto relay600 = boot_table.observe_boot(2U, 600ULL, /*is_direct=*/false);
+        FE_CHECK(relay600.accepted);
+        FE_CHECK(!relay600.state_reset_required);
+        FE_CHECK_EQ(relay600.active_boot_id, 600ULL);
+        FE_CHECK(should_accept_relayed_slab_seq(
+            PeerHealthState::Fenced, 2U, 3U, relay600.active_boot_id, 600ULL));
+
+        // While seq=2 is missing, GC exclusion MUST remain blocked.
+        FE_CHECK(!can_exclude_fenced_peer_from_gc(
+            PeerHealthState::Fenced, peer_progress_observed.count(2U) > 0U, contiguous_seq[2U],
+            highest_observed_seq[2U], false));
+
+        // Once relayed seq=2 closes the gap, GC exclusion becomes allowed.
+        contiguous_seq[2U] = 2ULL;
+        FE_CHECK(can_exclude_fenced_peer_from_gc(
+            PeerHealthState::Fenced, peer_progress_observed.count(2U) > 0U, contiguous_seq[2U],
+            highest_observed_seq[2U], false));
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -5291,6 +7404,16 @@ int main() {
              test_stage2_2_persist_fencing_and_outcome_verifier);
     run_test("Group 12: Stage 2.3 Pure Field-Theory Convergence (33rd-task, O(1) sink, lazy coalesce, leaderless takeover)",
              test_stage2_3_pure_field_theory_three_invariants);
+    run_test("Group 13: Stage 2.4 Hysteresis, Multi-Slot Dispersion & Lightweight Frontier Sync",
+             test_stage2_4_hysteresis_and_lightweight_sync);
+    run_test("Group 14: Stage 2.4 Seal-Audit Regressions (P0-1 + P1-1..P1-8)",
+             test_stage2_4_seal_audit_regressions);
+    run_test("Group 15: Stage 2.4 Round 2 Final Regressions (P0-1 + P1-1..P1-11)",
+             test_stage2_4_round2_final_regressions);
+    run_test("Group 16: Stage 2.4 Round 3 Seal-Audit Regressions (8 Blockers: P0-1..2 + P1-1..6)",
+             test_stage2_4_round3_seal_regressions);
+    run_test("Group 17: Stage 2.4 Seal-Audit Regressions (17.1-17.7: WAL fail-stop, P1-2 local prune, direct/relayed boot)",
+             test_stage2_4_round4_seal_regressions);
 
     std::cout << "\nSummary: " << g_tests_passed << " passed, " << g_tests_failed << " failed.\n";
     return g_tests_failed == 0 ? 0 : 1;

@@ -24,22 +24,22 @@ This document governs all architectural designs, C++20 implementations, test scr
   - `linearizable sink` (linearizable downstream arbitration sink)
 - Tight coupling to specific vertical industries or transactional business workflows is strictly prohibited; all examples and benchmarks must be modeled using abstract entity causal sequences, discrete time-bucket scheduling, and conserved concurrency permits.
 
-## 3. Evidence Tiers & Verify-Before-Writing Principle
+## 3. Evidence Tiers and Verify-Before-Write
 
-Strictly distinguish the following four evidence tiers; mixing or overstating tiers is prohibited:
-
-1. **Protocol Design & Algebraic Property Derivation**: Static analysis based on data-structure definitions, partial-order join-semilattice properties, and concurrent state machines.
-2. **Related Formal-Verification References**: When citing bounded model-checking conclusions from external formal specifications, explicitly state their finite bounds and preconditions; never claim a machine-checked refinement proof for the C++20 implementation.
-3. **Unit Tests & Sanitizer Verification**: Passing unit tests together with `ASan`/`UBSan` memory and undefined-behavior checks under standard compilers.
-4. **Multi-Process Real-Fault Benchmark Measurements**: Recorded logs from standalone OS processes, real disk persistence, and real process-crash / network-fault injection.
-
-All test pass counts, Sanitizer statuses, latency percentiles, throughputs, fault-recovery times, and verification digests must be genuinely executed in the target environment with raw logs retained before being written into documentation.
+- Strictly distinguish the following four verification tiers; never mix them or claim a higher tier than was achieved:
+  1. Mathematical derivation and algebraic property analysis;
+  2. Bounded exhaustive formal verification (e.g., bounded model checking with the official `TLC2`, such as the companion formal specifications in `causal-queue-field`);
+  3. Bounded-depth sampling simulation (e.g., `TLC2 -simulate`);
+  4. Prototype runtime measurement (C++20 unit/Sanitizer tests, single-host loopback, and multi-process real-fault benchmarks).
+- Every state count, trace count, exit code, benchmark metric, test pass count, Sanitizer status, and digest hash must come from measurement records actually written to disk. Do not report results before verifying them, and do not fill in data by speculation.
+- When two checkers agree on state-space statistics (total states, distinct states, and maximum depth all match), this must be stated truthfully as agreement of statistics. It **must not be claimed as strict state-graph isomorphism or edge-by-edge equivalence** unless a state-by-state/edge-by-edge graph isomorphism proof has actually been completed.
+- When citing bounded model-checking results from companion formal specifications, state their finite bounds and preconditions explicitly; never claim a machine-checked refinement proof from those formal models to the C++20 prototype in this repository.
 
 ## 4. Anti-Drift & Anti-Regression Hard Constraints
 
 ### 4.1 Unified Immutable State Primitive (Unified `FieldSlab`)
 
-- In-memory snapshots, append-only disk segment files, and peer UDP network synchronization must share the exact same immutable binary `FieldSlab` frame format, and all state absorption and crash recovery must execute through the same idempotent, commutative, associative monotone join operator $\sqcup$.
+- In-memory snapshots, append-only disk segment files, and peer network synchronization (transport-agnostic authenticated framing over UDP or TCP) must share the exact same immutable binary `FieldSlab` frame format, and all state absorption and crash recovery must execute through the same idempotent, commutative, associative monotone join operator $\sqcup$.
 - **Architectural regression is strictly prohibited**: Never degenerate into fragmented state machines consisting of a separate WAL + separate cold time-bucket archiver + separate tombstone storage files + background full LSM/B-Tree compaction trees.
 - Storage backends (`InMemoryBackend` and `SlabFileBackend`) must be interchangeable with zero changes to core algorithms. During recovery, torn-tail frames on active segments (truncated back to the last valid slab boundary) must be strictly distinguished from mid-segment checksum/length corruption (must return hard error `StatusCode::Corruption`; silent skipping is strictly prohibited).
 
@@ -53,11 +53,11 @@ All test pass counts, Sanitizer statuses, latency percentiles, throughputs, faul
 Subsequent implementations and refactors must fully preserve the following native field semantics and must never silently strip them for local convenience:
 
 - **Node-disjoint strictly totally ordered ballots**: `EpochGen` and `SlotGen` are uniformly encoded as `(round << 16) | owner_node_id`, completely eliminating same-generation ties.
-- **Associative active-window hot-key coalescing**: Keyed primarily by `(EntityId, SeqNo)`, using a monotone watermark per `(entity_id, coalescing_key)` to derive superseded older sequence numbers at read/projection time and settle them in order through the sink as `SupersededByCoalesce`; eagerly mutating tasks into revocations during `join` or directly deleting older records (which causes order divergence or causal cursor deadlock) is strictly prohibited.
+- **Associative active-window hot-key coalescing**: Keyed primarily by `(EntityId, SeqNo)`, using bucket-scoped monotone `CoalesceWatermarkRecord` witnesses (`witness_due_bucket`) to derive superseded older sequence numbers lazily at read/projection time (L1–L3) and settle them in order through the sink as `SupersededByCoalesce`; eagerly mutating tasks into revocations during `join` or directly deleting older records (which causes order divergence or causal cursor deadlock) is strictly prohibited.
 - **Monotone revocation & in-flight protection**: `RevokeTombstone` carries `target_due_bucket` and propagates inside `FieldSlab`; sink `try_revoke` must atomically verify that the predecessor is settled, the target is not executing in flight ($`m \notin \text{sink\_active}`$), the target is still pending, and per-bucket fencing holds.
 - **Dual-path causal predecessor barrier & cursor export**: Both the execution path and the revocation-settlement path must verify that `seq - 1` is settled before advancing the entity cursor, and both cursor advancement and entity closure must return an `EntityCursorRecord` for durable persistence and replication.
-- **Cross-channel conserved concurrency permits**: `initial_member_nodes` deterministically partitions `[0, CMax)`, preserving conservation and preventing livelock via `(slot_gen, slot_handoff_seq)` totally ordered flux, `LocalPermitTurn`, and leaderless symmetric takeover with downstream atomic per-slot claiming.
-- **Unbypassable `fsync`-before-send persistence ordering**: Before transmitting ownership handoff, permit transfer, or fence takeover state over the network, state must unconditionally be persisted and synced via `StorageBackend::flush_and_sync()`. Segment reclamation must strictly follow: write new segment -> segment `fsync` -> directory `fsync` -> `unlink` old segment -> directory `fsync`.
+- **Cross-channel conserved concurrency permits**: `initial_member_nodes` deterministically partitions `[0, CMax)`, preserving conservation and preventing livelock via `(slot_gen, slot_handoff_seq)` totally ordered flux, `LocalPermitTurn`, work-quantum hysteresis with cyclic dispersion, and symmetric leaderless fence takeover with downstream atomic per-slot claiming.
+- **Unbypassable `fsync`-before-send persistence ordering**: Before transmitting ownership handoff, permit transfer, or fence takeover state over the network, state must unconditionally be persisted and synced via `StorageBackend::flush_and_sync()`. Segment reclamation must strictly follow: write new segment -> segment `fsync` -> directory `fsync` -> `unlink` old segment -> directory `fsync`. A local WAL append/fsync failure must fail-stop (exit non-zero) rather than continue with unpersisted state; no cross-replica write quorum may mask that physical boundary.
 - **Unconditional cross-generation `known_seq` merging, contiguous global GC & safe recovery pruning**: Merging `OwnershipLeaseRecord` must take the unconditional per-entity $\max$ of `known_seq` across all generations; the global GC watermark may only advance contiguously across all non-fenced peers; recovery pruning must never use an unrelated peer's local watermark to prune local unsettled records.
 - **Unbypassable cold-start observer protection**: A node cold-restarting without local durable state must enter observer mode first and absorb verified `known_seq`, active cursors, bucket leases, and the permit flux ledger before participating in writes; bootstrapping a brand-new empty cluster must go through the explicit `bootstrap_initial_cluster()` path.
 
@@ -81,7 +81,12 @@ Subsequent implementations and refactors must fully preserve the following nativ
 - MVP v0.1 is strictly scoped to **4 core subsystems** (`field_slab` + `storage_backend`, `state_field`, `sync_protocol`, `permit_field` + `sink_interface`) and **4 multi-process fault-verification benchmarks**.
 - Expanding v0.1 scope to introduce a Web UI, external protocol proxy layer, general SQL/time-series query engine, or dynamic script-plugin runtime is strictly prohibited.
 
-### 4.8 Pure Field-Theory Anti-Degeneration Redlines
+## 5. Privacy & Release Security Redlines
+
+- Before committing any code, build scripts, test logs, or documentation, run a full scan confirming zero matches for: personal local absolute paths, private email addresses or real names, internal company/project/host aliases, private IP addresses, any keys/tokens/credentials, and non-public private tool or platform names.
+- All specifications and build instructions in the repository must remain 100% toolchain-agnostic, referencing only standard public tools (`cmake`, `make`, `clang++`, `g++`, `git`).
+
+## 6. Pure Field-Theory Anti-Degeneration Redlines
 
 Fixes, refactors, and extensions must never mask physical boundaries behind disguised coordination layers or weaken pure field-theory algebraic invariants. The following five classes of design are strictly prohibited:
 
@@ -89,9 +94,4 @@ Fixes, refactors, and extensions must never mask physical boundaries behind disg
 2. **No storage-layer cross-replica write/persistence quorum gates**: Never insert cross-replica write quorum blocking gates on the local persistence or publication path; unreplicated single-node crash loss before gossip propagation is an explicit physical boundary and must be disclosed honestly rather than masked by quorum coordination.
 3. **No unwired or unit-test-only protocol mechanisms**: Never retain dead write-token leases, unexercised write-generation fences, or unused wire protocol versions; every bounded-memory or lifecycle claim must be exercised and verified in multi-process runtime tests.
 4. **No mixing entity-scoped monotonic state into bucket-scoped horizon projection (`pi_W`) or destructive join mutation**: Never force entity-scoped cursor state into bucket-scoped GC horizon projection (`pi_W`) via resident exception tables or Pareto skylines; never eagerly mutate tasks into revocation tombstones during `join`; never maintain $O(N^2)$ derived side-tables to paper over state divergence.
-5. **No reliance on unbounded outcome history for core safety arbitration**: Core causal safety and single-outcome arbitration must rely solely on `O(1)` sequential `settled_seq` per unclosed entity and monotonic bucket fencing; outcome records are strictly bounded diagnostics and must never become an unbounded safety dependency.
-
-## 5. Privacy & Release Security Redlines
-
-- Before committing any code, build scripts, test logs, or documentation, run a full scan confirming zero matches for: personal local absolute paths, private email addresses or real names, internal company/project/host aliases, private IP addresses, any keys/tokens/credentials, and non-public private tool or platform names.
-- All specifications and build instructions in the repository must remain 100% toolchain-agnostic, referencing only standard public tools (`cmake`, `make`, `clang++`, `g++`, `git`).
+5. **No hiding physical boundaries behind coordinator patches or unbounded outcome history**: State-cardinality costs and physical fault boundaries must be disclosed directly rather than hidden behind unbounded history retention or implicit global coordinators. Core causal safety and single-outcome arbitration must rely solely on `O(1)` sequential `settled_seq` per unclosed entity and monotonic bucket fencing; outcome records are strictly bounded diagnostics and must never become an unbounded safety dependency.
